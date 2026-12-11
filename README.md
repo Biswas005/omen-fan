@@ -174,6 +174,8 @@ while the laptop is off or in another OS. 100 % turns the limit off.
 - **Ryzen tuning unavailable:** run `sudo omen-fan-setup check`. It shows
   whether ryzenadj is found and whether it reaches the SMU; `sudo
   omen-fan-setup install` adds ryzenadj or the `ryzen_smu` module if needed.
+- **Power Save behaves like Balanced:** run `sudo tools/eco-test.sh` to compare
+  the Eco codes (`0x100` and `0x50`); see [docs/hp-wmi-differences.md](docs/hp-wmi-differences.md).
 - **Permission denied in the app:** log out and back in (the `omen` group).
 
 ## How it fits together

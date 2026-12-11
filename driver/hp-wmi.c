@@ -122,6 +122,8 @@ enum hp_thermal_profile_omen_v1 {
 	 * Mainline/omen-space use 0x50 here.
 	 */
 	HP_OMEN_V1_THERMAL_PROFILE_COOL        = 0x100,
+	/* Mainline's Eco/"cool" code for V1 boards (reads back as 0x50). */
+	HP_OMEN_V1_THERMAL_PROFILE_COOL_MAINLINE = 0x50,
 };
 
 enum hp_thermal_profile_omen_flags {
@@ -768,6 +770,20 @@ module_param(disable_pl_default_actualization, bool, 0644);
 MODULE_PARM_DESC(disable_pl_default_actualization,
 		 "Skip WMI 0x29 default PL1/PL2 actualization (default: false; auto-latched on 0W RAPL collapse)");
 
+/*
+ * Code sent for Eco ("cool" / "low-power") on Omen V1 boards. Writable at
+ * runtime so both candidates can be compared without rebuilding:
+ *   echo 0x50 > /sys/module/hp_wmi/parameters/omen_eco_code
+ * then select the Eco profile again. Only the low byte reaches the firmware.
+ */
+static unsigned int omen_eco_code = HP_OMEN_V1_THERMAL_PROFILE_COOL;
+module_param(omen_eco_code, uint, 0644);
+MODULE_PARM_DESC(omen_eco_code,
+		 "Omen V1 Eco/cool thermal profile code: 0x100 (sent as 0x00, default) or 0x50 (mainline)");
+
+/* Last thermal profile byte sent with WMI 0x1A, for thermal_profile_raw. */
+static int omen_tp_last_sent = -1;
+
 static struct rfkill *wifi_rfkill;
 static struct rfkill *bluetooth_rfkill;
 static struct rfkill *wwan_rfkill;
@@ -1132,6 +1148,7 @@ static int omen_thermal_profile_set(int mode)
 	if (ret)
 		return ret < 0 ? ret : -EINVAL;
 
+	omen_tp_last_sent = buffer[1];
 	return mode;
 }
 
@@ -2009,6 +2026,29 @@ static ssize_t chassis_temp_show(struct device *dev,
 static DEVICE_ATTR_RO(chassis_temp);
 
 /*
+ * thermal_profile_raw — what the last WMI 0x1A write sent and what the EC's
+ * thermal profile register holds now, e.g. "policy=v1 sent=0x50 ec=0x50". For checking
+ * which Eco code the firmware actually takes.
+ */
+static ssize_t thermal_profile_raw_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	int ec = omen_thermal_profile_get();
+	int ver = omen_get_thermal_policy_version();
+	char sent[8] = "none";
+
+	if (ec < 0)
+		return ec;
+	if (omen_tp_last_sent >= 0)
+		snprintf(sent, sizeof(sent), "0x%02x", omen_tp_last_sent);
+	if (ver < 0)
+		return sysfs_emit(buf, "policy=? sent=%s ec=0x%02x\n", sent, ec);
+	return sysfs_emit(buf, "policy=v%d sent=%s ec=0x%02x\n", ver, sent, ec);
+}
+
+static DEVICE_ATTR_RO(thermal_profile_raw);
+
+/*
  * battery_charge_mode — legacy HP WMI command type 0x2B (GBCC / SBCC).
  * Lets userspace switch the EC firmware charge state safely on Victus/OMEN
  * models that lack native kernel charge_control_end_threshold support.
@@ -2117,6 +2157,7 @@ static struct attribute *hp_wmi_attrs[] = {
 	&dev_attr_gpu_mux_supported_modes.attr,
 	&dev_attr_chassis_temp.attr,
 	&dev_attr_battery_charge_mode.attr,
+	&dev_attr_thermal_profile_raw.attr,
 	NULL,
 };
 
@@ -2133,6 +2174,9 @@ static umode_t hp_wmi_attrs_is_visible(struct kobject *kobj,
 
 	if (attr == &dev_attr_gpu_tgp.attr || attr == &dev_attr_gpu_ppab.attr)
 		return is_victus_s_thermal_profile() ? attr->mode : 0;
+
+	if (attr == &dev_attr_thermal_profile_raw.attr)
+		return (is_omen_thermal_profile() || is_victus_s_thermal_profile()) ? attr->mode : 0;
 
 	/*
 	 * Probe the chassis temp query once to decide visibility.
@@ -2539,6 +2583,7 @@ static int platform_profile_omen_get_ec(enum platform_profile_option *profile)
 		break;
 	case HP_OMEN_V0_THERMAL_PROFILE_COOL:
 	case HP_OMEN_V1_THERMAL_PROFILE_COOL:
+	case HP_OMEN_V1_THERMAL_PROFILE_COOL_MAINLINE:
 		*profile = PLATFORM_PROFILE_COOL;
 		break;
 	default:
@@ -2620,7 +2665,7 @@ static int platform_profile_omen_set_ec(enum platform_profile_option profile)
 	case PLATFORM_PROFILE_COOL:
 	case PLATFORM_PROFILE_LOW_POWER:	/* same Eco mode, ppd's name for it */
 		tp = (tp_version == 0) ? HP_OMEN_V0_THERMAL_PROFILE_COOL
-				       : HP_OMEN_V1_THERMAL_PROFILE_COOL;
+				       : (int)omen_eco_code;
 		break;
 	default:
 		return -EOPNOTSUPP;

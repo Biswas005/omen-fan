@@ -98,3 +98,23 @@ Side effect: in Eco the EC reads back `0x00`, which the driver maps to
 "balanced". That only matters when the driver loads (it starts as Balanced
 until a profile is set; omen-daemon sets the saved one right away) and on AC
 plug/unplug, where the driver simply sends Eco again.
+
+### Comparing 0x100 with 0x50
+
+Mainline Linux and OMEN Space send `0x50` for Eco on V1 boards. If Power Save
+seems to behave like Balanced, compare both codes on your laptop:
+
+```sh
+sudo tools/eco-test.sh
+```
+
+It runs Balanced, Eco with `0x100`, Eco with `0x50` and Performance, and for
+each one records the power limits the firmware sets (`ryzenadj -i`), the GPU
+power limit, the EC register and the CPU watts, fan speed and temperature under
+a 25-second all-core load. The code can also be switched by hand without
+rebuilding; select Eco again afterwards:
+
+```sh
+echo 0x50 | sudo tee /sys/module/hp_wmi/parameters/omen_eco_code
+cat /sys/devices/platform/hp-wmi/thermal_profile_raw   # policy=v1 sent=0x50 ec=0x50
+```
