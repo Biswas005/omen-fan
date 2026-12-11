@@ -215,5 +215,5 @@ kernel modules in `driver/` are **GPL-2.0-or-later**, like Linux.
 ## Support
 
 If omen-fan saves your fans or your battery, you can
-[buy me a coffee](https://buymeacoffee.com/YOUR_BMC_USERNAME). Bug reports
+[buy me a coffee](https://buymeacoffee.com/biswas005). Bug reports
 with `omen-cli doctor` output help just as much.
