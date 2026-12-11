@@ -7,7 +7,7 @@ kernel driver installed through DKMS.
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Biswas005/omen-fan)](https://github.com/Biswas005/omen-fan/releases)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/YOUR_BMC_USERNAME)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/biswas005)
 
 > **Use at your own risk.** This software writes to firmware (WMI/EC) and can
 > undervolt your CPU. It is tested on the machines listed below; other boards
