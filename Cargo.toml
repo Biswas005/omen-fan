@@ -4,6 +4,7 @@ members = [
   "crates/omen-daemon",
   "crates/omen-ui",
   "crates/omen-cli",
+  "crates/omen-tray",
 ]
 resolver = "2"
 

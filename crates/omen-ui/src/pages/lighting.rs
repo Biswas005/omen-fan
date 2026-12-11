@@ -1,4 +1,4 @@
-use crate::{theme::*, App};
+use crate::{theme::*, App, LightingDraft};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use omen_core::*;
 use std::time::Instant;
@@ -50,72 +50,117 @@ fn keyboard_card(app: &mut App, caps: &Capabilities, ui: &mut Ui) {
     let Some(d) = &mut app.lighting else { return };
     let frame = d.lighting.frame(t);
     let uses_colors = d.lighting.effect.uses_colors();
+    let subtitle = if !uses_colors {
+        "This effect makes its own colours"
+    } else if d.selected_zone.is_none() {
+        "All zones selected: one colour for the whole keyboard. Click a zone to colour it on its own."
+    } else {
+        "Each zone keeps its own colour, also in Breathing and Colour wave"
+    };
     let mut edited = false;
-
-    card(ui, "Keyboard", Some(if uses_colors { "Click a zone, then pick its colour" } else { "This effect makes its own colours" }), |ui| {
+    card(ui, "Keyboard", Some(subtitle), |ui| {
         let picker_w = 300.0;
-        ui.horizontal_top(|ui| {
-            let kb_w = (ui.available_width() - picker_w - 24.0).max(320.0);
-            ui.vertical(|ui| {
-                ui.set_width(kb_w);
-                if let Some(z) = keyboard(ui, kb_w, &frame, d.selected_zone, d.lighting.brightness_pct) {
-                    d.selected_zone = z.min(d.lighting.zones.len() - 1);
-                }
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (i, name) in caps.kbd_zones.iter().enumerate() {
-                        let on = d.selected_zone == i;
-                        let c = d.lighting.zones.get(i).copied().unwrap_or([255, 255, 255]);
-                        let b = egui::Button::new(RichText::new(format!("●  {}", capitalize(name))).color(if on { TEXT } else { MUTED }))
-                            .fill(if on { SURFACE_3 } else { SURFACE_2 })
-                            .stroke(Stroke::new(1.0_f32, if on { rgb(c) } else { BORDER }))
-                            .rounding(999.0);
-                        if ui.add(b).clicked() {
-                            d.selected_zone = i;
-                        }
-                    }
+        if ui.available_width() >= 760.0 {
+            ui.horizontal_top(|ui| {
+                let kb_w = ui.available_width() - picker_w - 24.0;
+                ui.vertical(|ui| {
+                    ui.set_width(kb_w);
+                    keyboard_side(ui, d, caps, &frame, kb_w);
+                });
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.set_width(picker_w);
+                    edited |= picker_side(ui, d, uses_colors);
                 });
             });
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                ui.set_width(picker_w);
-                ui.add_enabled_ui(uses_colors, |ui| {
-                    let zone = d.selected_zone.min(d.lighting.zones.len() - 1);
-                    let c = d.lighting.zones[zone];
-                    let mut color = Color32::from_rgb(c[0], c[1], c[2]);
-                    if egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque) {
-                        d.lighting.zones[zone] = [color.r(), color.g(), color.b()];
-                        edited = true;
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
-                        for sw in SWATCHES {
-                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                            ui.painter().rect_filled(r, 6.0, rgb(sw));
-                            if resp.hovered() {
-                                ui.painter().rect_stroke(r, 6.0, Stroke::new(2.0_f32, TEXT));
-                            }
-                            if resp.clicked() {
-                                d.lighting.zones[zone] = sw;
-                                edited = true;
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                    if ui.add(ghost_button("Use this colour on all zones")).clicked() {
-                        let c = d.lighting.zones[zone];
-                        d.lighting.zones.iter_mut().for_each(|z| *z = c);
-                        edited = true;
-                    }
-                });
-            });
-        });
+        } else {
+            let w = ui.available_width();
+            keyboard_side(ui, d, caps, &frame, w);
+            ui.add_space(10.0);
+            edited |= picker_side(ui, d, uses_colors);
+        }
     });
     if edited {
         d.dirty = true;
         d.last_edit = Instant::now();
     }
+}
+
+fn keyboard_side(ui: &mut Ui, d: &mut LightingDraft, caps: &Capabilities, frame: &[Rgb], width: f32) {
+    let last = d.lighting.zones.len().saturating_sub(1);
+    if let Some(z) = keyboard(ui, width, frame, d.selected_zone, d.lighting.brightness_pct) {
+        d.selected_zone = Some(z.min(last));
+    }
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if zone_chip(ui, "All zones", None, d.selected_zone.is_none()) {
+            d.selected_zone = None;
+        }
+        for (i, name) in caps.kbd_zones.iter().enumerate() {
+            let c = d.lighting.zones.get(i).copied().unwrap_or([255, 255, 255]);
+            if zone_chip(ui, &capitalize(name), Some(rgb(c)), d.selected_zone == Some(i)) {
+                d.selected_zone = Some(i);
+            }
+        }
+    });
+}
+
+/// Colour picker for the selected zone (or all of them). Returns true on edit.
+fn picker_side(ui: &mut Ui, d: &mut LightingDraft, uses_colors: bool) -> bool {
+    let mut edited = false;
+    let last = d.lighting.zones.len().saturating_sub(1);
+    let sel = d.selected_zone.map(|z| z.min(last));
+    let set = |zones: &mut Vec<Rgb>, v: Rgb| match sel {
+        Some(z) => zones[z] = v,
+        None => zones.iter_mut().for_each(|x| *x = v),
+    };
+    ui.add_enabled_ui(uses_colors, |ui| {
+        let c = d.lighting.zones[sel.unwrap_or(0)];
+        let mut color = Color32::from_rgb(c[0], c[1], c[2]);
+        if egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque) {
+            set(&mut d.lighting.zones, [color.r(), color.g(), color.b()]);
+            edited = true;
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+            for sw in SWATCHES {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                ui.painter().rect_filled(r, 6.0, rgb(sw));
+                if resp.hovered() {
+                    ui.painter().rect_stroke(r, 6.0, Stroke::new(2.0_f32, TEXT));
+                }
+                if resp.clicked() {
+                    set(&mut d.lighting.zones, sw);
+                    edited = true;
+                }
+            }
+        });
+        if let Some(z) = sel {
+            ui.add_space(4.0);
+            if ui.add(ghost_button("Copy to all zones")).clicked() {
+                let c = d.lighting.zones[z];
+                d.lighting.zones.iter_mut().for_each(|x| *x = c);
+                edited = true;
+            }
+        }
+    });
+    edited
+}
+
+fn zone_chip(ui: &mut Ui, label: &str, color: Option<Color32>, on: bool) -> bool {
+    let text = if color.is_some() { format!("{label}     ") } else { label.to_string() };
+    let b = egui::Button::new(RichText::new(text).color(if on { TEXT } else { MUTED }))
+        .fill(if on { SURFACE_3 } else { SURFACE_2 })
+        .stroke(Stroke::new(if on { 1.5_f32 } else { 1.0 }, if on { color.unwrap_or(ACCENT) } else { BORDER }))
+        .rounding(999.0)
+        .min_size(Vec2::new(0.0, 30.0));
+    let resp = ui.add(b);
+    if let Some(c) = color {
+        let r = resp.rect;
+        ui.painter().circle_filled(egui::pos2(r.right() - 12.0, r.center().y), 4.5, c);
+    }
+    resp.clicked()
 }
 
 fn effect_card(app: &mut App, ui: &mut Ui) {
@@ -138,18 +183,14 @@ fn effect_card(app: &mut App, ui: &mut Ui) {
             }
         });
         ui.add_space(8.0);
-        let mut b = d.lighting.brightness_pct as f32;
         row(ui, "Brightness", None, |ui| {
-            if ui.add(egui::Slider::new(&mut b, 0.0..=100.0).suffix(" %")).changed() {
-                d.lighting.brightness_pct = b.round() as u8;
+            if ui.add(egui::Slider::new(&mut d.lighting.brightness_pct, 0..=100).suffix(" %")).changed() {
                 edited = true;
             }
         });
         if d.lighting.effect.is_animated() {
-            let mut sp = d.lighting.speed as f32;
             row(ui, "Speed", None, |ui| {
-                if ui.add(egui::Slider::new(&mut sp, 1.0..=10.0).step_by(1.0)).changed() {
-                    d.lighting.speed = sp.round() as u8;
+                if ui.add(egui::Slider::new(&mut d.lighting.speed, 1..=10)).changed() {
                     edited = true;
                 }
             });
@@ -187,7 +228,7 @@ fn effect_tile(ui: &mut Ui, effect: LightingEffect, colors: &[Rgb], selected: bo
 }
 
 /// Draws a laptop keyboard tinted by zone; returns the zone that was clicked.
-fn keyboard(ui: &mut Ui, width: f32, frame: &[Rgb], selected: usize, brightness: u8) -> Option<usize> {
+fn keyboard(ui: &mut Ui, width: f32, frame: &[Rgb], selected: Option<usize>, brightness: u8) -> Option<usize> {
     // Main block rows as key widths in units; then a 4-column numpad.
     const ROWS: [&[f32]; 6] = [
         &[1.0; 15],
@@ -232,7 +273,8 @@ fn keyboard(ui: &mut Ui, width: f32, frame: &[Rgb], selected: usize, brightness:
         let fill = lerp_color(Color32::from_rgb(28, 31, 40), lit, 0.55);
         p.rect_filled(r.expand(1.5), 6.0, lit.gamma_multiply(0.35));
         p.rect_filled(r, 5.0, fill);
-        p.rect_stroke(r, 5.0, Stroke::new(1.0_f32, if z == selected { TEXT.gamma_multiply(0.9) } else { lit.gamma_multiply(0.8) }));
+        let picked = selected.map_or(true, |s| s == z);
+        p.rect_stroke(r, 5.0, Stroke::new(if picked { 1.5_f32 } else { 1.0 }, if picked { TEXT.gamma_multiply(0.9) } else { lit.gamma_multiply(0.5) }));
         if resp.clicked() && pointer.is_some_and(|pt| r.contains(pt)) {
             clicked = Some(z);
         }

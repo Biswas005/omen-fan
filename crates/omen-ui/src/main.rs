@@ -145,7 +145,8 @@ pub struct CurveDraft {
 
 pub struct LightingDraft {
     pub lighting: KeyboardLighting,
-    pub selected_zone: usize,
+    /// `None` = all zones selected as one unit.
+    pub selected_zone: Option<usize>,
     pub dirty: bool,
     pub last_edit: Instant,
 }
@@ -173,8 +174,10 @@ pub struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let zoom = cc.storage.and_then(|s| eframe::get_value::<f32>(s, ZOOM_KEY)).unwrap_or(1.0).clamp(0.75, 2.0);
-        cc.egui_ctx.set_pixels_per_point(zoom);
+        // Zoom multiplies the desktop's own scale (HiDPI / KDE scaling), it
+        // doesn't replace it. Ctrl +/-/0 change it too.
+        let zoom = cc.storage.and_then(|s| eframe::get_value::<f32>(s, ZOOM_KEY)).unwrap_or(1.0).clamp(0.5, 2.5);
+        cc.egui_ctx.set_zoom_factor(zoom);
         install_fonts(&cc.egui_ctx);
         apply_style(&cc.egui_ctx);
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -206,8 +209,8 @@ impl App {
     }
 
     pub fn set_zoom(&mut self, ctx: &egui::Context, z: f32) {
-        self.zoom = z.clamp(0.75, 2.0);
-        ctx.set_pixels_per_point(self.zoom);
+        self.zoom = z.clamp(0.5, 2.5);
+        ctx.set_zoom_factor(self.zoom);
     }
 
     fn drain(&mut self) {
@@ -245,7 +248,7 @@ impl App {
             let mut l = s.state.system_settings.keyboard.clone().unwrap_or_else(|| KeyboardLighting::omen_red(zones));
             let last = *l.zones.last().unwrap_or(&[255, 32, 16]);
             l.zones.resize(zones, last);
-            let sel = self.lighting.as_ref().map(|d| d.selected_zone).unwrap_or(0).min(zones - 1);
+            let sel = self.lighting.as_ref().and_then(|d| d.selected_zone).map(|z| z.min(zones - 1));
             self.lighting = Some(LightingDraft { lighting: l, selected_zone: sel, dirty: false, last_edit: Instant::now() });
         }
         if !self.tuning.as_ref().is_some_and(|d| d.dirty) {
@@ -280,6 +283,8 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // Keyboard zoom (Ctrl +/-) changes the factor behind our back.
+        self.zoom = ctx.zoom_factor();
         self.drain();
         self.sync_drafts();
         self.flush_drafts();
@@ -321,7 +326,9 @@ impl eframe::App for App {
         toasts(self, ctx);
 
         // Animated previews need frames; otherwise a calm 1 Hz tick.
-        let animating = self.page == Page::Lighting && self.lighting.as_ref().is_some_and(|d| d.lighting.effect.is_animated());
+        let animating = (self.page == Page::Lighting && self.lighting.as_ref().is_some_and(|d| d.lighting.effect.is_animated()))
+            || (self.page == Page::Graphics && self.snapshot.as_ref().is_some_and(|s| s.live.gpu.available))
+            || (self.page == Page::Tuning && self.snapshot.as_ref().is_some_and(|s| s.live.autotune.running));
         ctx.request_repaint_after(if animating { Duration::from_millis(33) } else { Duration::from_millis(1000) });
     }
 }

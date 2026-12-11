@@ -36,6 +36,9 @@ pub fn co_per_core_arg(core: u32, offset: i8) -> u32 {
 }
 
 fn find_ryzenadj() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("OMEN_RYZENADJ") {
+        return Some(PathBuf::from(p));
+    }
     let from_path = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).map(|d| d.join("ryzenadj")).collect::<Vec<_>>())
         .unwrap_or_default();
@@ -47,6 +50,10 @@ fn find_ryzenadj() -> Option<PathBuf> {
 }
 
 fn is_amd() -> bool {
+    // Debug builds only: lets the auto-tune be exercised on non-AMD test machines.
+    if cfg!(debug_assertions) && std::env::var_os("OMEN_TEST_AMD").is_some() {
+        return true;
+    }
     fs::read_to_string("/proc/cpuinfo")
         .map(|s| s.lines().any(|l| l.starts_with("vendor_id") && l.contains("AuthenticAMD")))
         .unwrap_or(false)
@@ -70,6 +77,27 @@ pub fn physical_cores() -> u8 {
         }
     }
     set.len().min(64) as u8
+}
+
+/// First logical CPU of each physical core, ordered like the SMU's core
+/// numbers (by package, then core id).
+pub fn core_cpus() -> Vec<u32> {
+    let mut seen: Vec<((u32, u32), u32)> = Vec::new();
+    if let Ok(dir) = fs::read_dir("/sys/devices/system/cpu") {
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(n) = name.strip_prefix("cpu").and_then(|n| n.parse::<u32>().ok()) else { continue };
+            let topo = e.path().join("topology");
+            let read = |f: &str| fs::read_to_string(topo.join(f)).ok().and_then(|s| s.trim().parse::<u32>().ok());
+            let (Some(core), pkg) = (read("core_id"), read("physical_package_id").unwrap_or(0)) else { continue };
+            match seen.iter_mut().find(|(k, _)| *k == (pkg, core)) {
+                Some((_, cpu)) => *cpu = (*cpu).min(n),
+                None => seen.push(((pkg, core), n)),
+            }
+        }
+    }
+    seen.sort();
+    seen.into_iter().map(|(_, cpu)| cpu).collect()
 }
 
 pub fn clamp_tuning(t: &mut RyzenTuning, cores: u8) {
@@ -325,6 +353,17 @@ impl Ryzen {
             Some(e) => bail!(e),
             None => Ok(()),
         }
+    }
+
+    /// Clear the crash hold without applying anything (auto-tune expects crashes).
+    pub fn clear_hold(&mut self) {
+        Self::disarm();
+        self.status.held_after_crash = false;
+    }
+
+    /// Whether the last apply's Curve Optimizer write was accepted.
+    pub fn co_accepted(&self) -> bool {
+        self.status.results.iter().filter(|r| r.item == "Curve Optimizer").all(|r| r.ok)
     }
 
     /// User confirmed the system is fine: clear the hold and apply again.

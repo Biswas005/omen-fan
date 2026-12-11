@@ -255,6 +255,48 @@ fn ryzen_cmd(args: &[String]) -> Result<()> {
             println!("{GREEN}Tuning re-enabled{RESET}");
             print_ryzen(&s, true);
         }
+        (Some("autotune"), sub) => {
+            match sub {
+                Some("stop") => {
+                    expect_ok(send(Request::StopAutotune)?)?;
+                    println!("{GREEN}Auto-tune stopped; previous settings restored{RESET}");
+                }
+                Some("apply") => {
+                    let s = expect_ok(send(Request::ApplyAutotune)?)?;
+                    print_ryzen(&s, true);
+                }
+                Some(preset @ ("quick" | "standard" | "thorough")) => {
+                    let secs = omen_core::AUTOTUNE_PRESETS
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(preset))
+                        .map(|(_, s)| *s)
+                        .unwrap_or(180);
+                    expect_ok(send(Request::StartAutotune { secs_per_core: secs })?)?;
+                    println!("{GREEN}Auto-tune started ({secs} s per core per value).{RESET} Follow it with: omen-cli ryzen autotune");
+                }
+                None | Some("status") => {
+                    let a = &snapshot.live.autotune;
+                    let state = if a.running {
+                        match a.testing {
+                            Some(v) => format!("running: testing {v} on core {}/{} ({:.0}% of this value)", a.core + 1, a.cores, a.step_progress * 100.0),
+                            None => "running: waiting to start the next value".into(),
+                        }
+                    } else if a.finished {
+                        match a.recommended {
+                            Some(r) => format!("finished: recommended {r} (omen-cli ryzen autotune apply)"),
+                            None => "finished without a usable value".into(),
+                        }
+                    } else {
+                        "not run yet (omen-cli ryzen autotune quick|standard|thorough)".into()
+                    };
+                    println!("{BOLD}Auto-tune{RESET}        {state}");
+                    for l in a.log.iter().rev().take(8).rev() {
+                        println!("  {DIM}{l}{RESET}");
+                    }
+                }
+                Some(other) => bail!("unknown autotune command '{other}' (quick, standard, thorough, status, stop, apply)"),
+            }
+        }
         (Some("co"), Some("off")) => {
             t.co_mode = CoMode::Off;
             set_tuning(t)?;
@@ -391,6 +433,7 @@ fn usage() {
     println!("  ryzen limits stapm=W fast=W slow=W tctl=C   Set any of the power limits");
     println!("  ryzen limits reset              Stop overriding the firmware limits");
     println!("  ryzen resume                    Re-enable tuning after a crash hold");
+    println!("  ryzen autotune [quick|standard|thorough|stop|apply]   Find a stable all-core CO");
     println!("  doctor                          Check drivers and hardware support");
     println!("  version                         Print the version");
 }

@@ -18,6 +18,7 @@ use std::{
 };
 use tracing::{error, info, warn};
 
+mod autotune;
 mod charge;
 mod gpu;
 mod hardware_ext;
@@ -29,6 +30,13 @@ use hardware_ext as hwext;
 const SLOW_TICK: Duration = Duration::from_secs(10);
 
 fn main() -> Result<()> {
+    // `omen-daemon --stress SECS`: the auto-tune's stress worker.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--stress") {
+        let secs = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(60);
+        std::process::exit(autotune::stress_main(secs));
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -48,7 +56,72 @@ fn main() -> Result<()> {
         thread::sleep(Duration::from_millis(sleep_ms));
     });
 
+    let tuner = daemon.clone();
+    thread::Builder::new().name("autotune".into()).spawn(move || autotune_worker(tuner))?;
+
     serve(daemon)
+}
+
+/// Runs auto-tune steps without holding the daemon lock during stress.
+fn autotune_worker(daemon: Arc<Mutex<Daemon>>) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let job = daemon.lock().autotune_next_job();
+        let Some((value, cpus, secs)) = job else { continue };
+        let mut passed = true;
+        let mut why = String::new();
+        'cores: for (i, cpu) in cpus.iter().enumerate() {
+            {
+                let mut d = daemon.lock();
+                if !d.autotune.status.running {
+                    passed = false;
+                    why = "stopped".into();
+                    break;
+                }
+                d.autotune.status.core = i as u8;
+            }
+            let mut child = match autotune::spawn_stress(*cpu, secs) {
+                Ok(c) => c,
+                Err(e) => {
+                    passed = false;
+                    why = format!("couldn't start the stress test: {e}");
+                    break;
+                }
+            };
+            let started = Instant::now();
+            loop {
+                thread::sleep(Duration::from_millis(500));
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() {
+                            passed = false;
+                            why = format!("core {i} miscalculated");
+                            break 'cores;
+                        }
+                        break;
+                    }
+                    Ok(None) => {
+                        let mut d = daemon.lock();
+                        if !d.autotune.status.running {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            passed = false;
+                            why = "stopped".into();
+                            break 'cores;
+                        }
+                        let frac = (started.elapsed().as_secs_f32() / secs as f32).min(1.0);
+                        d.autotune.status.step_progress = (i as f32 + frac) / cpus.len() as f32;
+                    }
+                    Err(e) => {
+                        passed = false;
+                        why = format!("stress test error: {e}");
+                        break 'cores;
+                    }
+                }
+            }
+        }
+        daemon.lock().autotune_finish_step(value, passed, &why);
+    }
 }
 
 fn serve(daemon: Arc<Mutex<Daemon>>) -> Result<()> {
@@ -139,6 +212,7 @@ struct Daemon {
     rgb: lighting::Engine,
     gpu: gpu::GpuSwitch,
     gpu_info: GpuInfo,
+    autotune: autotune::Autotune,
 }
 
 impl Daemon {
@@ -146,7 +220,13 @@ impl Daemon {
         let hw = Hardware::detect();
         let lighting = lighting::Lighting::detect();
         let charger = charge::ChargeLimiter::new();
-        let ryzen = ryzen::Ryzen::detect();
+        let mut ryzen = ryzen::Ryzen::detect();
+        let (autotune, autotune_crashed) = autotune::Autotune::load();
+        if autotune_crashed {
+            // The freeze was the auto-tune's own test value: no crash hold.
+            warn!("auto-tune: previous boot froze during a test value; continuing with a safer one");
+            ryzen.clear_hold();
+        }
         let mut state = load_or_init_db(&db_path, &hw)?;
         fill_runtime_caps(&mut state.capabilities, &lighting, &charger, &ryzen);
         info!(
@@ -189,6 +269,7 @@ impl Daemon {
             rgb,
             gpu,
             gpu_info,
+            autotune,
         })
     }
 
@@ -220,8 +301,10 @@ impl Daemon {
         if let Some(enabled) = settings.win_lock {
             let _ = lighting::apply_win_lock(enabled);
         }
-        if let Err(err) = self.ryzen.apply(&settings.ryzen, false) {
-            warn!("ryzen tuning: {err:#}");
+        if !self.autotune.status.running {
+            if let Err(err) = self.ryzen.apply(&settings.ryzen, false) {
+                warn!("ryzen tuning: {err:#}");
+            }
         }
         if let Some(enabled) = settings.cpu_boost_enabled {
             let _ = hwext::apply_cpu_boost(enabled);
@@ -299,13 +382,74 @@ impl Daemon {
             self.gpu_info = self.gpu.info();
             if self.resume.resumed() {
                 info!("resume detected: re-applying tuning");
-                let tuning = self.state.system_settings.ryzen.clone();
+                let tuning = self.active_tuning();
                 if let Err(err) = self.ryzen.apply(&tuning, false) {
                     warn!("ryzen tuning after resume: {err:#}");
                 }
             }
         }
         Ok(())
+    }
+
+    /// Saved tuning, or the auto-tune's test value while it runs.
+    fn active_tuning(&self) -> RyzenTuning {
+        let mut t = self.state.system_settings.ryzen.clone();
+        if let (true, Some(v)) = (self.autotune.status.running, self.autotune.status.testing) {
+            t.co_mode = CoMode::AllCore;
+            t.co_all = v;
+        }
+        t
+    }
+
+    /// Pick and apply the next auto-tune value; returns what to stress.
+    fn autotune_next_job(&mut self) -> Option<(i8, Vec<u32>, u32)> {
+        let at = &mut self.autotune;
+        if !at.status.running || at.busy || at.not_before.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        at.not_before = None;
+        let Some(value) = autotune::next_value(at.status.best_pass, at.status.first_fail) else {
+            self.autotune.finish(None);
+            let before = self.autotune.before.clone();
+            let _ = self.ryzen.apply(&before, true);
+            return None;
+        };
+        at.busy = true;
+        at.status.testing = Some(value);
+        at.status.step_progress = 0.0;
+        at.log(format!("Testing {value}…"));
+        at.save(); // before applying: a freeze must find this on disk
+        let tuning = self.active_tuning();
+        let applied = self.ryzen.apply(&tuning, true);
+        if applied.is_err() || !self.ryzen.co_accepted() {
+            let why = self
+                .ryzen
+                .status
+                .results
+                .iter()
+                .find(|r| r.item == "Curve Optimizer" && !r.ok)
+                .map(|r| r.detail.clone())
+                .or_else(|| applied.err().map(|e| format!("{e:#}")))
+                .unwrap_or_else(|| "ryzenadj failed".into());
+            self.autotune.busy = false;
+            self.autotune.status.testing = None;
+            self.autotune.finish(Some(format!("Can't continue: Curve Optimizer {why}")));
+            let before = self.autotune.before.clone();
+            let _ = self.ryzen.apply(&before, true);
+            return None;
+        }
+        let secs = self.autotune.status.secs_per_core;
+        Some((value, ryzen::core_cpus(), secs))
+    }
+
+    fn autotune_finish_step(&mut self, value: i8, passed: bool, why: &str) {
+        self.autotune.busy = false;
+        if why == "stopped" || !self.autotune.status.running {
+            let before = self.autotune.before.clone();
+            let _ = self.ryzen.apply(&before, true);
+            return;
+        }
+        self.autotune.record(value, passed, why);
     }
 
     fn apply_lighting(&mut self, l: &KeyboardLighting) -> Result<()> {
@@ -417,7 +561,7 @@ impl Daemon {
     fn apply_profile(&mut self, profile: &Profile) -> Result<()> {
         let _ = self.hw.set_platform_mode(profile.platform_mode.as_deref());
         // The firmware rewrites the power limits when the profile changes.
-        let tuning = self.state.system_settings.ryzen.clone();
+        let tuning = self.active_tuning();
         if tuning.is_active() {
             if let Err(err) = self.ryzen.apply(&tuning, false) {
                 warn!("ryzen tuning after profile change: {err:#}");
@@ -479,6 +623,7 @@ impl Daemon {
                 win_lock: self.win_lock,
                 ryzen: self.ryzen.status.clone(),
                 gpu: self.gpu_info.clone(),
+                autotune: self.autotune.status.clone(),
             },
         }
     }
@@ -627,7 +772,36 @@ impl Daemon {
                     self.state.system_settings.win_lock = Some(enabled);
                     save_state_db(&self.db_path, &self.state)?;
                 }
+                Request::StartAutotune { secs_per_core } => {
+                    anyhow::ensure!(self.ryzen.status.available, "Ryzen tuning unavailable");
+                    anyhow::ensure!(!self.autotune.status.running, "auto-tune is already running");
+                    anyhow::ensure!(self.ryzen.status.co_supported != Some(false), "the CPU firmware refuses Curve Optimizer writes");
+                    self.ryzen.clear_hold();
+                    let before = self.state.system_settings.ryzen.clone();
+                    self.autotune.start(secs_per_core, self.ryzen.cores, before);
+                }
+                Request::StopAutotune => {
+                    if self.autotune.status.running {
+                        self.autotune.stop();
+                        if !self.autotune.busy {
+                            let before = self.autotune.before.clone();
+                            let _ = self.ryzen.apply(&before, true);
+                        }
+                    }
+                }
+                Request::ApplyAutotune => {
+                    let rec = self.autotune.status.recommended.context("no auto-tune result yet")?;
+                    let mut t = self.state.system_settings.ryzen.clone();
+                    t.co_mode = CoMode::AllCore;
+                    t.co_all = rec;
+                    self.state.system_settings.ryzen = t.clone();
+                    save_state_db(&self.db_path, &self.state)?;
+                    self.ryzen.apply(&t, true)?;
+                    self.autotune.log(format!("Applied {rec} as your all-core Curve Optimizer"));
+                    self.autotune.save();
+                }
                 Request::SetRyzenTuning { mut tuning } => {
+                    anyhow::ensure!(!self.autotune.status.running, "stop the auto-tune first");
                     anyhow::ensure!(
                         self.ryzen.status.available,
                         "Ryzen tuning unavailable: {}",

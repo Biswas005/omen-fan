@@ -1,0 +1,15 @@
+[package]
+name = "omen-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "System tray icon for omen-fan"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+resvg.workspace = true
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+omen-core = { path = "../omen-core" }

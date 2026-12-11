@@ -512,6 +512,11 @@ pub struct GpuInfo {
     pub dgpu_power: Option<String>,
     /// Connected outputs as (connector, GPU vendor).
     pub displays: Vec<(String, String)>,
+    /// Marketing names from pci.ids, e.g. "Radeon 680M", "GeForce RTX 3070 Ti Laptop GPU".
+    #[serde(default)]
+    pub igpu_name: Option<String>,
+    #[serde(default)]
+    pub dgpu_name: Option<String>,
 }
 
 /// Steam launch option for running a game on the NVIDIA GPU in Hybrid mode.
@@ -592,6 +597,36 @@ impl RyzenTuning {
     pub fn is_active(&self) -> bool {
         self.has_co() || self.has_limits()
     }
+}
+
+// ---------- Curve Optimizer auto-tune ----------
+
+/// Seconds of stress per core for each test value.
+pub const AUTOTUNE_PRESETS: [(&str, u32); 3] = [("Quick", 60), ("Standard", 180), ("Thorough", 600)];
+
+/// Margin (in CO steps) added back to the most negative stable value.
+pub const AUTOTUNE_MARGIN: i8 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct AutotuneStatus {
+    pub running: bool,
+    /// Value under test.
+    pub testing: Option<i8>,
+    /// Physical core under test (0-based) and how many there are.
+    pub core: u8,
+    pub cores: u8,
+    /// 0..1 progress of the current value.
+    pub step_progress: f32,
+    pub secs_per_core: u32,
+    /// Most negative value that passed so far.
+    pub best_pass: Option<i8>,
+    /// Least negative value that failed so far.
+    pub first_fail: Option<i8>,
+    /// Finished: suggested all-core value (best pass + margin).
+    pub recommended: Option<i8>,
+    pub finished: bool,
+    /// Human-readable progress log, newest last.
+    pub log: Vec<String>,
 }
 
 /// Outcome of one ryzenadj setting.
@@ -713,6 +748,8 @@ pub struct LiveTelemetry {
     pub ryzen: RyzenStatus,
     #[serde(default)]
     pub gpu: GpuInfo,
+    #[serde(default)]
+    pub autotune: AutotuneStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -748,6 +785,11 @@ pub enum Request {
     ResumeRyzenTuning,
     /// Switch the BIOS GPU mode (takes effect after a reboot).
     SetGpuMux { mode: GpuMux },
+    /// Find the most negative stable all-core Curve Optimizer value.
+    StartAutotune { secs_per_core: u32 },
+    StopAutotune,
+    /// Save and apply the auto-tune's recommended all-core value.
+    ApplyAutotune,
     Reload,
 }
 

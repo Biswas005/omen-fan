@@ -188,7 +188,7 @@ find_binary() {
 install_files() {
     local bindir="$1"
     log "Installing binaries to $bindir"
-    for b in omen-cli omen-daemon omen-ui; do
+    for b in omen-cli omen-daemon omen-ui omen-tray; do
         install -Dm755 "$(find_binary "$b")" "$bindir/$b"
     done
     install -Dm755 "$SRC_DIR/setup.sh" "$bindir/omen-fan-setup"
@@ -389,6 +389,7 @@ cmd_install() {
 
     echo
     ok "${C_B}Done.${C_R} Open 'OMEN Control' from your app menu, or run: omen-cli status"
+    log "Tray icon: turn it on in OMEN Control → About (or run omen-tray)"
     [[ $mode == git ]] && log "Update later with: sudo omen-fan-setup update"
 }
 
@@ -454,7 +455,9 @@ cmd_uninstall() {
 
     systemctl disable --now omen-fan-update.timer omen-daemon.service 2>/dev/null || true
     rm -f /etc/systemd/system/{omen-daemon.service,omen-fan-update.service,omen-fan-update.timer}
-    rm -f "$bindir"/{omen-cli,omen-daemon,omen-ui,omen-fan-setup}
+    pkill -x omen-tray 2>/dev/null || true
+    rm -f "$bindir"/{omen-cli,omen-daemon,omen-ui,omen-tray,omen-fan-setup}
+    rm -f /home/*/.config/autostart/omen-tray.desktop
     rm -f /usr/share/applications/omen-fan.desktop /usr/share/icons/hicolor/scalable/apps/omen-fan.svg
     rm -f /etc/modules-load.d/omen-fan.conf /run/omen-fand.sock "$STATE_DIR/ryzen.armed"
     if have dkms; then

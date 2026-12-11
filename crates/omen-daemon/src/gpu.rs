@@ -109,7 +109,63 @@ fn displays() -> Vec<(String, String, bool)> {
     out
 }
 
-pub struct GpuSwitch;
+/// Names of the iGPU and the NVIDIA dGPU from pci.ids, e.g. "Radeon 680M"
+/// and "GeForce RTX 3070 Ti Laptop GPU".
+fn gpu_names() -> (Option<String>, Option<String>) {
+    let mut ids: Vec<(String, String)> = Vec::new();
+    if let Ok(dir) = fs::read_dir("/sys/bus/pci/devices") {
+        for e in dir.flatten() {
+            let p = e.path();
+            if !fs::read_to_string(p.join("class")).unwrap_or_default().trim().starts_with("0x03") {
+                continue;
+            }
+            let id = |f: &str| fs::read_to_string(p.join(f)).ok().map(|s| s.trim().trim_start_matches("0x").to_lowercase());
+            if let (Some(v), Some(d)) = (id("vendor"), id("device")) {
+                ids.push((v, d));
+            }
+        }
+    }
+    let db = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"]
+        .iter()
+        .find_map(|p| fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let lookup = |vendor: &str, device: &str| -> Option<String> {
+        let mut in_vendor = false;
+        for line in db.lines() {
+            if !line.starts_with('\t') && !line.starts_with('#') {
+                in_vendor = line.starts_with(vendor);
+            } else if in_vendor && line.starts_with('\t') && !line.starts_with("\t\t") {
+                let l = line.trim_start();
+                if l.starts_with(device) {
+                    let name = l[device.len()..].trim();
+                    // "GA104M [GeForce RTX 3070 Ti Mobile / Max-Q]" -> text in brackets
+                    let name = match (name.find('['), name.rfind(']')) {
+                        (Some(a), Some(b)) if b > a => &name[a + 1..b],
+                        _ => name,
+                    };
+                    return Some(name.trim().to_string());
+                }
+            }
+        }
+        None
+    };
+    let mut igpu = None;
+    let mut dgpu = None;
+    for (v, d) in ids {
+        let name = lookup(&v, &d);
+        match v.as_str() {
+            "10de" => dgpu = dgpu.or(name.or(Some("NVIDIA GPU".into()))),
+            "1002" => igpu = igpu.or(name.map(|n| if n.starts_with("Radeon") { n } else { format!("Radeon {n}") }).or(Some("AMD Radeon".into()))),
+            "8086" => igpu = igpu.or(name.or(Some("Intel Graphics".into()))),
+            _ => {}
+        }
+    }
+    (igpu, dgpu)
+}
+
+pub struct GpuSwitch {
+    names: (Option<String>, Option<String>),
+}
 
 impl GpuSwitch {
     /// Remember the mode this boot started with (once per boot).
@@ -122,7 +178,7 @@ impl GpuSwitch {
                 let _ = fs::write(BOOT_MODE, m.key());
             }
         }
-        Self
+        Self { names: gpu_names() }
     }
 
     pub fn info(&self) -> GpuInfo {
@@ -152,6 +208,8 @@ impl GpuSwitch {
             routing,
             dgpu_power,
             displays: shown.into_iter().map(|(c, v, _)| (c, v)).collect(),
+            igpu_name: self.names.0.clone(),
+            dgpu_name: self.names.1.clone(),
         }
     }
 
@@ -191,5 +249,18 @@ impl GpuSwitch {
             warn!("GPU switch: {last_err}");
         }
         bail!("the BIOS refused the switch ({last_err})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bracket_name_extraction() {
+        let name = "GA104M [GeForce RTX 3070 Ti Mobile / Max-Q]";
+        let n = match (name.find('['), name.rfind(']')) {
+            (Some(a), Some(b)) if b > a => &name[a + 1..b],
+            _ => name,
+        };
+        assert_eq!(n, "GeForce RTX 3070 Ti Mobile / Max-Q");
     }
 }

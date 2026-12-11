@@ -53,10 +53,25 @@ pub fn show(app: &mut App, s: &Snapshot, ui: &mut Ui) {
     ui.add_space(14.0);
 
     card(ui, "App", None, |ui| {
-        let mut z = app.zoom;
-        row(ui, "Interface scale", None, |ui| {
-            if ui.add(egui::Slider::new(&mut z, 0.75..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
-                app.set_zoom(ui.ctx(), z);
+        row(ui, "Interface scale", Some("On top of your desktop scaling · Ctrl + / Ctrl − / Ctrl 0"), |ui| {
+            if ui.add(ghost_button("Reset")).clicked() {
+                app.set_zoom(ui.ctx(), 1.0);
+            }
+            // Listed backwards: row() lays its controls out right-to-left.
+            let presets = [("150%", 1.5_f32), ("125%", 1.25), ("110%", 1.1), ("100%", 1.0), ("90%", 0.9)];
+            let labels: Vec<&str> = presets.iter().map(|p| p.0).collect();
+            let sel = presets.iter().position(|p| (p.1 - app.zoom).abs() < 0.01);
+            if let Some(i) = segmented(ui, "zoom", &labels, sel) {
+                app.set_zoom(ui.ctx(), presets[i].1);
+            }
+        });
+        let mut tray = tray_enabled();
+        row(ui, "Tray icon", Some("Profiles, max fan and keyboard from the panel; starts with your session"), |ui| {
+            if switch(ui, &mut tray).changed() {
+                match set_tray(tray) {
+                    Ok(()) => app.toast(crate::ToastKind::Ok, if tray { "Tray icon on" } else { "Tray icon off" }),
+                    Err(e) => app.toast(crate::ToastKind::Error, format!("Tray: {e}")),
+                }
             }
         });
         ui.add_space(4.0);
@@ -73,4 +88,35 @@ pub fn show(app: &mut App, s: &Snapshot, ui: &mut Ui) {
                 .color(MUTED),
         );
     });
+}
+
+fn autostart_file() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(base.join("autostart/omen-tray.desktop"))
+}
+
+fn tray_enabled() -> bool {
+    autostart_file().is_some_and(|p| p.exists())
+}
+
+/// Start/stop the tray now and at every login.
+fn set_tray(on: bool) -> std::io::Result<()> {
+    let path = autostart_file().ok_or_else(|| std::io::Error::other("no HOME"))?;
+    if on {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(
+            &path,
+            "[Desktop Entry]\nType=Application\nName=OMEN Control tray\nExec=omen-tray\nIcon=omen-fan\n\
+             X-GNOME-Autostart-enabled=true\nNoDisplay=true\n",
+        )?;
+        std::process::Command::new("omen-tray").spawn().map(|_| ())
+    } else {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::process::Command::new("pkill").args(["-x", "omen-tray"]).status();
+        Ok(())
+    }
 }

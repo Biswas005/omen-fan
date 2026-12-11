@@ -24,6 +24,8 @@ kernel driver installed through DKMS.
 | **Windows-key lock** | For games. |
 | **Battery charge limit** | Stop charging at 50–100 %. Uses the kernel threshold where it exists, otherwise HP's charge-inhibit mode. |
 | **Ryzen tuning** | All-core **or per-core** Curve Optimizer and STAPM / PPT / Tctl limits via `ryzenadj`, re-applied after resume and profile changes, with a crash hold (below). |
+| **Curve Optimizer auto-tune** | Stress-tests every core at -5, -10, -15 … then refines, survives freezes (the frozen value is marked unstable after the restart) and recommends your stable value with 2 steps of margin. |
+| **Tray icon** | `omen-tray`: switch profiles, max fan, keyboard effect and Win-lock from the panel; turn it on in About. |
 | **Graphics switching** | BIOS GPU mode (Hybrid / Discrete, plus Advanced Optimus / Integrated where the BIOS offers them) with reboot-pending tracking, dGPU power state, connected displays and a copyable PRIME launch option. |
 | **Monitoring** | CPU temp, load, clocks, package power; GPU temp, hotspot, power; battery level and health. |
 | **One-command install and updates** | `setup.sh` installs everything, DKMS rebuilds the driver on kernel updates, optional weekly auto-update. |
@@ -72,7 +74,9 @@ Log out and back in once afterwards so the `omen` group applies.
 
 Without git: download `omen-fan-x86_64-unknown-linux-gnu.tar.gz` from
 [Releases](https://github.com/Biswas005/omen-fan/releases), extract it, and
-run `sudo ./setup.sh` inside the folder (no Rust needed).
+run `sudo ./setup.sh` inside the folder (no Rust needed). Every push to
+`main` refreshes the **nightly** pre-release; a new version number in
+`Cargo.toml` publishes a regular release.
 
 ### Update, auto-update, uninstall
 
@@ -107,12 +111,21 @@ omen-cli ryzen co cores -20,-15,-25,-20,-10,-20,-25,-15
 omen-cli ryzen limits stapm=45 fast=60 slow=54 tctl=95
 omen-cli ryzen limits reset
 omen-cli ryzen resume                         # after a crash hold
+omen-cli ryzen autotune standard              # find a stable all-core CO (quick|standard|thorough)
+omen-cli ryzen autotune apply                 # use its recommendation
 omen-cli doctor                               # what's loaded, for bug reports
 ```
 
 ### Finding your Curve Optimizer values
 
-Every core has its own limit, so per-core values beat a single all-core one.
+The easy way: **CPU Tuning → Auto-tune** (or `omen-cli ryzen autotune
+standard`). It tests -5, -10, -15 … on every core with stop-start load, then
+two steps between the last pass and the first failure. If the laptop freezes,
+restart it: the frozen value is recorded as unstable and the run continues
+90 seconds after login. At the end it suggests the most negative stable value
+plus 2 steps of margin; nothing is kept until you press **Apply**.
+
+By hand: every core has its own limit, so per-core values beat a single all-core one.
 Undervolt crashes happen mostly when one core boosts high under light,
 stop-start load, not under full load. `tools/co-test.sh` tests exactly that
 (needs `stress-ng`):
@@ -149,10 +162,10 @@ while the laptop is off or in another OS. 100 % turns the limit off.
 ## How it fits together
 
 ```
-omen-ui ─┐                      ┌─ /sys/firmware/acpi/platform_profile
-omen-cli ┴─ /run/omen-fand.sock ─ omen-daemon ─┼─ hp-wmi: fans, profiles, MUX, charge mode
-                                               ├─ hp-omen-extra: RGB, lightbar, Win-lock
-                                               └─ ryzenadj: Curve Optimizer, power limits
+omen-ui   ┐                                     ┌─ platform_profile: power modes
+omen-cli  ├─ /run/omen-fand.sock ─ omen-daemon ─┼─ hp-wmi: fans, Eco/profiles, MUX, charge mode
+omen-tray ┘                                     ├─ hp-omen-extra: RGB, lightbar, Win-lock
+                                                └─ ryzenadj: Curve Optimizer, power limits
 ```
 
 Settings live in `/var/lib/omen-fand/state.db`.

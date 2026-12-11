@@ -55,6 +55,9 @@ pub fn show(app: &mut App, s: &Snapshot, ui: &mut Ui) {
         ui.add_space(14.0);
     }
 
+    autotune_card(app, s, ui);
+    ui.add_space(14.0);
+
     let cores = s.state.capabilities.cpu_cores as usize;
     let saved = s.state.system_settings.ryzen.clone();
     let Some(d) = &mut app.tuning else { return };
@@ -175,4 +178,104 @@ fn result_pill(ui: &mut Ui, r: &TuneResult) {
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+fn autotune_card(app: &mut App, s: &Snapshot, ui: &mut Ui) {
+    let at = s.live.autotune.clone();
+    let refused = s.live.ryzen.co_supported == Some(false);
+    card(
+        ui,
+        "Auto-tune",
+        Some("Finds your most negative stable all-core value by stress-testing every core, one value at a time."),
+        |ui| {
+            if at.running {
+                let testing = at.testing.map(|v| v.to_string()).unwrap_or_else(|| "next value".into());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Testing {testing}")).font(bold(18.0)).color(ACCENT_2));
+                    if at.testing.is_some() && at.cores > 0 {
+                        chip(ui, &format!("core {} of {}", at.core + 1, at.cores), BLUE);
+                    }
+                    if let Some(b) = at.best_pass {
+                        chip(ui, &format!("stable so far: {b}"), GREEN);
+                    }
+                    if let Some(f) = at.first_fail {
+                        chip(ui, &format!("unstable at {f}"), RED);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ghost_button("Stop")).clicked() {
+                            app.send(Request::StopAutotune);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                progress_bar(ui, at.step_progress);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Keep the laptop plugged in and leave it alone. If it freezes, just restart it: the test value is marked unstable and the auto-tune carries on.")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+            } else if at.finished && at.recommended.is_some() {
+                let rec = at.recommended.unwrap_or(0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("Recommended: {rec}")).font(bold(22.0)).color(GREEN));
+                        ui.add_space(-6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Stable down to {} on every core, plus {AUTOTUNE_MARGIN} steps of margin.",
+                                at.best_pass.unwrap_or(rec)
+                            ))
+                            .color(MUTED),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary_button(&format!("Apply {rec}"))).clicked() {
+                            app.send(Request::ApplyAutotune);
+                        }
+                        if ui.add(ghost_button("Run again")).clicked() {
+                            app.send(Request::StartAutotune { secs_per_core: at.secs_per_core.max(60) });
+                        }
+                    });
+                });
+            } else {
+                if at.finished {
+                    callout(ui, YELLOW, "Last run found no usable value", at.log.last().map(|l| l.as_str()).unwrap_or(""));
+                    ui.add_space(6.0);
+                }
+                if refused {
+                    ui.label(RichText::new("Unavailable: the CPU firmware refuses Curve Optimizer writes.").color(MUTED));
+                    return;
+                }
+                ui.label(RichText::new("How long to stress each core per value:").color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    let cores = s.state.capabilities.cpu_cores.max(1) as u32;
+                    for (name, secs) in AUTOTUNE_PRESETS {
+                        // up to ~8 values are tested
+                        let total_min = (secs * cores * 8).div_ceil(60);
+                        let label = format!("{name} · up to ~{} min", total_min);
+                        if ui.add(ghost_button(&label)).on_hover_text(format!("{secs} s per core per value")).clicked() {
+                            app.send(Request::StartAutotune { secs_per_core: secs });
+                        }
+                    }
+                });
+            }
+            if !at.log.is_empty() {
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(RichText::new("Log").color(MUTED)).id_salt("autotune_log").show(ui, |ui| {
+                    for line in at.log.iter().rev().take(12) {
+                        ui.label(RichText::new(line).monospace().size(11.5).color(MUTED));
+                    }
+                });
+            }
+        },
+    );
+}
+
+fn progress_bar(ui: &mut Ui, frac: f32) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 5.0, SURFACE_3);
+    let mut done = r;
+    done.set_width(r.width() * frac.clamp(0.0, 1.0));
+    ui.painter().rect_filled(done, 5.0, ACCENT);
 }
