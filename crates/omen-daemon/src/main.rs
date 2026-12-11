@@ -18,8 +18,15 @@ use std::{
 };
 use tracing::{error, info, warn};
 
+mod charge;
+mod gpu;
 mod hardware_ext;
+mod lighting;
+mod ryzen;
 use hardware_ext as hwext;
+
+/// Slow housekeeping (charge limiter, resume check) runs this often.
+const SLOW_TICK: Duration = Duration::from_secs(10);
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -50,7 +57,18 @@ fn serve(daemon: Arc<Mutex<Daemon>>) -> Result<()> {
         let _ = fs::remove_file(path);
     }
     let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o666)).ok();
+    // With an `omen` group (created by setup.sh), only its members and root
+    // may talk to the daemon: it can undervolt the CPU. Without it, keep the
+    // old open socket so existing installs don't break.
+    match group_gid("omen") {
+        Some(gid) => {
+            std::os::unix::fs::chown(path, Some(0), Some(gid)).ok();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o660)).ok();
+        }
+        None => {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o666)).ok();
+        }
+    }
     info!("listening on {}", path.display());
 
     for stream in listener.incoming() {
@@ -67,6 +85,16 @@ fn serve(daemon: Arc<Mutex<Daemon>>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn group_gid(name: &str) -> Option<u32> {
+    fs::read_to_string("/etc/group")
+        .ok()?
+        .lines()
+        .find_map(|l| {
+            let mut f = l.split(':');
+            (f.next()? == name).then(|| f.nth(1)?.parse().ok())?
+        })
 }
 
 fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<Daemon>>) -> Result<()> {
@@ -99,24 +127,41 @@ struct Daemon {
     gpu_cache: Option<hwext::GpuTelemetry>,
     gpu_last_poll: Option<Instant>,
     tick_count: u64,
+    lighting: lighting::Lighting,
+    charger: charge::ChargeLimiter,
+    ryzen: ryzen::Ryzen,
+    resume: ryzen::ResumeDetector,
+    last_slow_tick: Instant,
+    // WMI-backed values, refreshed on the slow tick rather than per snapshot
+    // (the UI polls twice a second).
+    charge_mode: Option<String>,
+    win_lock: Option<bool>,
+    rgb: lighting::Engine,
+    gpu: gpu::GpuSwitch,
+    gpu_info: GpuInfo,
 }
 
 impl Daemon {
     fn new(db_path: PathBuf) -> Result<Self> {
         let hw = Hardware::detect();
+        let lighting = lighting::Lighting::detect();
+        let charger = charge::ChargeLimiter::new();
+        let ryzen = ryzen::Ryzen::detect();
         let mut state = load_or_init_db(&db_path, &hw)?;
-        // Merge in freshly-detected extra capabilities every startup, since
-        // these depend on what's plugged in / which kernel modules loaded
-        // this boot, not on anything persisted in the db.
-        state.capabilities.supports_cpu_power = hwext::RaplTracker::new().supported();
-        let gpu_range = hwext::read_gpu_power_limit_range();
-        state.capabilities.supports_gpu = hwext::read_gpu_telemetry().is_some();
-        state.capabilities.gpu_power_range_w = gpu_range;
-        state.capabilities.supports_charge_limit = hwext::charge_limit_path().is_some();
-        state.capabilities.supports_cpu_boost = hwext::cpu_boost_path().is_some();
-        state.capabilities.supports_kbd_backlight = hwext::kbd_backlight_path().is_some();
-        state.capabilities.supports_screen_brightness = hwext::backlight_path().is_some();
-        state.capabilities.supports_airplane_mode = hwext::read_airplane_mode().is_some();
+        fill_runtime_caps(&mut state.capabilities, &lighting, &charger, &ryzen);
+        info!(
+            "board {} | rgb zones {:?} | charge limit {:?} | ryzen tuning {}",
+            state.capabilities.board_name,
+            state.capabilities.kbd_zones,
+            state.capabilities.charge_limit_backend,
+            ryzen.status.unavailable_reason.as_deref().unwrap_or("available"),
+        );
+        if ryzen.status.held_after_crash {
+            warn!("previous session ended uncleanly with Ryzen tuning active; tuning held until re-enabled");
+        }
+        let rgb = lighting::Engine::start(lighting.clone());
+        let gpu = gpu::GpuSwitch::init();
+        let gpu_info = gpu.info();
         Ok(Self {
             db_path,
             state,
@@ -134,6 +179,16 @@ impl Daemon {
             gpu_cache: None,
             gpu_last_poll: None,
             tick_count: 0,
+            lighting,
+            charger,
+            ryzen,
+            resume: ryzen::ResumeDetector::new(),
+            last_slow_tick: Instant::now() - SLOW_TICK,
+            charge_mode: None,
+            win_lock: None,
+            rgb,
+            gpu,
+            gpu_info,
         })
     }
 
@@ -145,7 +200,28 @@ impl Daemon {
         // survive a daemon/reboot instead of resetting to hardware defaults.
         let settings = self.state.system_settings.clone();
         if let Some(pct) = settings.charge_limit_pct {
-            let _ = hwext::apply_charge_limit(pct);
+            if let Err(err) = self.charger.set_limit(pct) {
+                warn!("charge limit: {err:#}");
+            }
+        }
+        if !self.state.capabilities.kbd_zones.is_empty() {
+            match &settings.keyboard {
+                Some(l) => {
+                    let l = l.clone();
+                    let _ = self.apply_lighting(&l);
+                }
+                // First run with the RGB driver: remember what the firmware shows.
+                None => {
+                    self.state.system_settings.keyboard = self.lighting.read();
+                    let _ = save_state_db(&self.db_path, &self.state);
+                }
+            }
+        }
+        if let Some(enabled) = settings.win_lock {
+            let _ = lighting::apply_win_lock(enabled);
+        }
+        if let Err(err) = self.ryzen.apply(&settings.ryzen, false) {
+            warn!("ryzen tuning: {err:#}");
         }
         if let Some(enabled) = settings.cpu_boost_enabled {
             let _ = hwext::apply_cpu_boost(enabled);
@@ -213,7 +289,39 @@ impl Daemon {
         }
 
         self.push_history(raw);
+
+        if self.last_slow_tick.elapsed() >= SLOW_TICK {
+            self.last_slow_tick = Instant::now();
+            if let Some(limit) = self.state.system_settings.charge_limit_pct {
+                self.charger.enforce(limit);
+            }
+            self.refresh_wmi_status();
+            self.gpu_info = self.gpu.info();
+            if self.resume.resumed() {
+                info!("resume detected: re-applying tuning");
+                let tuning = self.state.system_settings.ryzen.clone();
+                if let Err(err) = self.ryzen.apply(&tuning, false) {
+                    warn!("ryzen tuning after resume: {err:#}");
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn apply_lighting(&mut self, l: &KeyboardLighting) -> Result<()> {
+        self.lighting.apply(l)?;
+        if !l.effect.is_animated() {
+            let _ = self.lighting.apply_lightbar(l);
+        }
+        self.rgb.set(Some(l.clone()));
+        Ok(())
+    }
+
+    fn refresh_wmi_status(&mut self) {
+        self.charge_mode = charge::read_hp_mode();
+        if self.state.capabilities.supports_win_lock {
+            self.win_lock = lighting::read_win_lock();
+        }
     }
 
     fn avg_temp(&self) -> f32 {
@@ -308,10 +416,15 @@ impl Daemon {
 
     fn apply_profile(&mut self, profile: &Profile) -> Result<()> {
         let _ = self.hw.set_platform_mode(profile.platform_mode.as_deref());
-        if let Some(mode) = &profile.graphics_mode {
-            let _ = self.hw.set_graphics_mode(mode.clone());
-            self.graphics_mode = Some(mode.clone());
+        // The firmware rewrites the power limits when the profile changes.
+        let tuning = self.state.system_settings.ryzen.clone();
+        if tuning.is_active() {
+            if let Err(err) = self.ryzen.apply(&tuning, false) {
+                warn!("ryzen tuning after profile change: {err:#}");
+            }
         }
+        // GPU MUX is a global, reboot-to-apply setting now (Graphics page);
+        // the old per-profile `graphics_mode` field is no longer applied here.
         if profile.max_fan || profile.fan_mode == FanMode::Max {
             self.hw.set_max_fan(true)?;
             self.max_fan_active = true;
@@ -361,6 +474,11 @@ impl Daemon {
                 gpu_power_w: self.gpu_cache.as_ref().map(|g| g.power_w),
                 battery_pct: battery.map(|(pct, _)| pct),
                 battery_health_pct: battery.and_then(|(_, health)| health),
+                battery_status: hwext::read_battery_status(),
+                battery_charge_mode: self.charge_mode.clone(),
+                win_lock: self.win_lock,
+                ryzen: self.ryzen.status.clone(),
+                gpu: self.gpu_info.clone(),
             },
         }
     }
@@ -441,16 +559,19 @@ impl Daemon {
                     }
                     save_state_db(&self.db_path, &self.state)?;
                 }
-                Request::SetGraphicsMode { profile, mode } => {
-                    let p = self.state.profile_mut(&profile).context("unknown profile")?;
-                    p.graphics_mode = mode.clone();
-                    if self.state.active_profile == profile {
-                        if let Some(mode) = mode {
-                            let _ = self.hw.set_graphics_mode(mode.clone());
-                            self.graphics_mode = Some(mode);
-                        }
+                Request::SetGraphicsMode { mode, .. } => {
+                    // Older clients: treat as the global GPU switch.
+                    let key = match &mode {
+                        Some(GraphicsMode::Hybrid) => "hybrid",
+                        Some(GraphicsMode::Discrete) => "discrete",
+                        Some(GraphicsMode::Optimus) => "optimus",
+                        Some(GraphicsMode::Custom(v)) => v.as_str(),
+                        None => "",
+                    };
+                    if let Some(m) = GpuMux::parse(key) {
+                        self.gpu.set(m)?;
+                        self.gpu_info = self.gpu.info();
                     }
-                    save_state_db(&self.db_path, &self.state)?;
                 }
                 Request::SetBatteryBehavior { enabled, battery_mode, restore_ac_profile } => {
                     self.state.battery_behavior.enabled = enabled;
@@ -459,9 +580,14 @@ impl Daemon {
                     save_state_db(&self.db_path, &self.state)?;
                 }
                 Request::SetChargeLimit { pct } => {
-                    hwext::apply_charge_limit(pct)?;
+                    let pct = pct.clamp(50, 100);
+                    self.charger.set_limit(pct)?;
+                    if pct >= 100 {
+                        self.charger.release();
+                    }
                     self.state.system_settings.charge_limit_pct = Some(pct);
                     save_state_db(&self.db_path, &self.state)?;
+                    self.refresh_wmi_status();
                 }
                 Request::SetCpuBoost { enabled } => {
                     hwext::apply_cpu_boost(enabled)?;
@@ -469,9 +595,62 @@ impl Daemon {
                     save_state_db(&self.db_path, &self.state)?;
                 }
                 Request::SetKeyboardBacklight { pct } => {
-                    hwext::apply_kbd_backlight(pct)?;
-                    self.state.system_settings.kbd_backlight_pct = Some(pct);
+                    if self.state.capabilities.kbd_zones.is_empty() {
+                        hwext::apply_kbd_backlight(pct)?;
+                        self.state.system_settings.kbd_backlight_pct = Some(pct);
+                    } else {
+                        let zones = self.state.capabilities.kbd_zones.len();
+                        let mut l = self
+                            .state
+                            .system_settings
+                            .keyboard
+                            .clone()
+                            .unwrap_or_else(|| KeyboardLighting::omen_red(zones));
+                        l.brightness_pct = pct.min(100);
+                        self.apply_lighting(&l)?;
+                        self.state.system_settings.keyboard = Some(l);
+                    }
                     save_state_db(&self.db_path, &self.state)?;
+                }
+                Request::SetKeyboardLighting { mut lighting } => {
+                    let zones = self.state.capabilities.kbd_zones.len().max(1);
+                    lighting.zones.truncate(zones);
+                    lighting.brightness_pct = lighting.brightness_pct.min(100);
+                    lighting.speed = lighting.speed.clamp(1, 10);
+                    self.apply_lighting(&lighting)?;
+                    self.state.system_settings.keyboard = Some(lighting);
+                    save_state_db(&self.db_path, &self.state)?;
+                }
+                Request::SetWinLock { enabled } => {
+                    lighting::apply_win_lock(enabled)?;
+                    self.win_lock = Some(enabled);
+                    self.state.system_settings.win_lock = Some(enabled);
+                    save_state_db(&self.db_path, &self.state)?;
+                }
+                Request::SetRyzenTuning { mut tuning } => {
+                    anyhow::ensure!(
+                        self.ryzen.status.available,
+                        "Ryzen tuning unavailable: {}",
+                        self.ryzen.status.unavailable_reason.clone().unwrap_or_default()
+                    );
+                    anyhow::ensure!(
+                        !self.ryzen.status.held_after_crash,
+                        "tuning is on hold after an unclean shutdown; re-enable it first"
+                    );
+                    ryzen::clamp_tuning(&mut tuning, self.ryzen.cores);
+                    // Save first: if these values freeze the machine, the
+                    // crash hold keeps them from being applied at next boot.
+                    self.state.system_settings.ryzen = tuning.clone();
+                    save_state_db(&self.db_path, &self.state)?;
+                    self.ryzen.apply(&tuning, true)?;
+                }
+                Request::SetGpuMux { mode } => {
+                    self.gpu.set(mode)?;
+                    self.gpu_info = self.gpu.info();
+                }
+                Request::ResumeRyzenTuning => {
+                    let tuning = self.state.system_settings.ryzen.clone();
+                    self.ryzen.resume_after_crash(&tuning)?;
                 }
                 Request::SetScreenBrightness { pct } => {
                     hwext::apply_screen_brightness(pct)?;
@@ -490,6 +669,7 @@ impl Daemon {
                 }
                 Request::Reload => {
                     self.state = load_or_init_db(&self.db_path, &self.hw)?;
+                    fill_runtime_caps(&mut self.state.capabilities, &self.lighting, &self.charger, &self.ryzen);
                 }
             }
             Ok(self.snapshot())
@@ -513,7 +693,6 @@ struct Hardware {
     temp: Option<PathBuf>,
     platform_profile: Option<PathBuf>,
     graphics_mode: Option<PathBuf>,
-    graphics_modes: Vec<GraphicsMode>,
     max_fan: Option<PathBuf>,
     power_online: Option<PathBuf>,
 }
@@ -527,11 +706,12 @@ impl Hardware {
         let graphics_mode = PathBuf::from("/sys/devices/platform/hp-wmi/graphics_mode");
         let graphics_modes_path = PathBuf::from("/sys/devices/platform/hp-wmi/graphics_modes");
         let max_fan = PathBuf::from("/sys/devices/platform/hp-wmi/fan_speed_max");
-        let board_name = fs::read_to_string("/sys/devices/platform/hp-wmi/board_name")
-            .unwrap_or_else(|_| "HP Omen".into())
-            .trim()
-            .to_string();
-        let board_id = fs::read_to_string("/sys/devices/platform/hp-wmi/board_id")
+        let board_name = fs::read_to_string("/sys/class/dmi/id/product_name")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HP Omen".into());
+        let board_id = fs::read_to_string("/sys/class/dmi/id/board_name")
             .ok()
             .map(|s| s.trim().to_string());
         let platform_modes = if let Ok(text) = fs::read_to_string(&platform_choices) {
@@ -553,7 +733,8 @@ impl Hardware {
             board_id,
             platform_modes,
             graphics_modes: graphics_modes.clone(),
-            supports_max_fan: max_fan.exists(),
+            // hp-wmi has no separate attribute: pwm1_enable=0 is full speed.
+            supports_max_fan: max_fan.exists() || hwmon.as_ref().is_some_and(|h| h.join("pwm1_enable").exists()),
             supports_graphics_mode: graphics_mode.exists(),
             pwm_path: hwmon.as_ref().map(|h| h.join("pwm1").display().to_string()),
             rpm_path: hwmon.as_ref().map(|h| h.join("fan1_input").display().to_string()),
@@ -566,6 +747,11 @@ impl Hardware {
             supports_kbd_backlight: false,
             supports_screen_brightness: false,
             supports_airplane_mode: false,
+            charge_limit_backend: None,
+            kbd_zones: vec![],
+            lightbar_zones: 0,
+            supports_win_lock: false,
+            cpu_cores: 0,
         };
         let power_online = detect_power();
         Self {
@@ -576,7 +762,6 @@ impl Hardware {
             temp,
             platform_profile: platform_profile.exists().then_some(platform_profile),
             graphics_mode: graphics_mode.exists().then_some(graphics_mode),
-            graphics_modes,
             max_fan: max_fan.exists().then_some(max_fan),
             power_online,
         }
@@ -625,6 +810,12 @@ impl Hardware {
     fn set_max_fan(&self, enabled: bool) -> Result<()> {
         if let Some(p) = &self.max_fan {
             fs::write(p, if enabled { "0" } else { "1" })?;
+        } else if enabled {
+            // Leaving max needs no write here: the caller switches to
+            // manual (1) or auto (2) right after.
+            if let Some(p) = &self.pwm_enable {
+                fs::write(p, b"0")?;
+            }
         }
         Ok(())
     }
@@ -638,10 +829,21 @@ impl Hardware {
     fn set_platform_mode(&self, mode: Option<&str>) -> Result<()> {
         let Some(mode) = mode else { return Ok(()); };
         let Some(path) = &self.platform_profile else { return Ok(()); };
-        anyhow::ensure!(
-            self.caps.platform_modes.iter().any(|m| m.key == mode),
-            "platform profile '{mode}' not supported on this machine"
-        );
+        let supported = |m: &str| self.caps.platform_modes.iter().any(|p| p.key == m);
+        // The Eco profile has different names per board: Omen-path boards
+        // (e.g. 8A44) offer "cool", Victus-S ones "low-power", Victus "quiet".
+        let mode = if supported(mode) {
+            mode
+        } else {
+            match mode {
+                "low-power" | "cool" | "quiet" => ["low-power", "cool", "quiet"]
+                    .into_iter()
+                    .find(|m| supported(m))
+                    .unwrap_or(mode),
+                _ => mode,
+            }
+        };
+        anyhow::ensure!(supported(mode), "platform profile '{mode}' not supported on this machine");
         if self.read_platform_mode().as_deref() == Some(mode) {
             return Ok(());
         }
@@ -649,23 +851,6 @@ impl Hardware {
         Ok(())
     }
 
-    fn set_graphics_mode(&self, mode: GraphicsMode) -> Result<()> {
-        let Some(path) = &self.graphics_mode else { return Ok(()); };
-        let wanted = match mode {
-            GraphicsMode::Hybrid => "hybrid".to_string(),
-            GraphicsMode::Discrete => "discrete".to_string(),
-            GraphicsMode::Optimus => "optimus".to_string(),
-            GraphicsMode::Custom(v) => v,
-        };
-        anyhow::ensure!(self.graphics_modes.iter().any(|m| match m {
-            GraphicsMode::Hybrid => wanted == "hybrid",
-            GraphicsMode::Discrete => wanted == "discrete",
-            GraphicsMode::Optimus => wanted == "optimus",
-            GraphicsMode::Custom(v) => *v == wanted,
-        }), "graphics mode not supported");
-        fs::write(path, wanted)?;
-        Ok(())
-    }
 
     fn read_graphics_mode(&self) -> Option<GraphicsMode> {
         let raw = fs::read_to_string(self.graphics_mode.as_ref()?).ok()?;
@@ -676,6 +861,30 @@ impl Hardware {
             other => GraphicsMode::Custom(other.to_string()),
         })
     }
+}
+
+/// Capabilities that depend on this boot (loaded modules, installed tools),
+/// never on the database. Called at startup and after `Reload`.
+fn fill_runtime_caps(
+    caps: &mut Capabilities,
+    lighting: &lighting::Lighting,
+    charger: &charge::ChargeLimiter,
+    ryzen: &ryzen::Ryzen,
+) {
+    caps.supports_cpu_power = hwext::RaplTracker::new().supported();
+    caps.supports_gpu = hwext::read_gpu_telemetry().is_some();
+    caps.gpu_power_range_w = hwext::read_gpu_power_limit_range();
+    caps.charge_limit_backend = charger.backend;
+    caps.supports_charge_limit = charger.backend.is_some();
+    caps.supports_cpu_boost = hwext::cpu_boost_path().is_some();
+    caps.kbd_zones = lighting.zone_names();
+    caps.lightbar_zones = lighting.lightbar_zones();
+    // The RGB card replaces the plain backlight slider when zones exist.
+    caps.supports_kbd_backlight = caps.kbd_zones.is_empty() && hwext::kbd_backlight_path().is_some();
+    caps.supports_win_lock = lighting::Lighting::supports_win_lock();
+    caps.supports_screen_brightness = hwext::backlight_path().is_some();
+    caps.supports_airplane_mode = hwext::read_airplane_mode().is_some();
+    caps.cpu_cores = ryzen.cores;
 }
 
 fn parse_graphics_modes(text: &str) -> Vec<GraphicsMode> {

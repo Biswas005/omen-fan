@@ -1,0 +1,9 @@
+[Unit]
+Description=Update omen-fan (daemon, UI and kernel modules)
+Documentation=https://github.com/Biswas005/omen-fan
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/omen-fan-setup update --yes --quiet

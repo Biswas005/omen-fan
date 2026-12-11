@@ -1,0 +1,4 @@
+# Kbuild: module list for out-of-tree builds (DKMS and setup.sh use this;
+# the Makefile is only a convenience wrapper for manual builds).
+obj-m += hp-wmi.o
+obj-m += hp-omen-extra.o

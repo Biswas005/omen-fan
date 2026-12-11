@@ -191,11 +191,17 @@ pub fn read_battery() -> Option<(f32, Option<f32>)> {
     Some((pct, health))
 }
 
+/// "Charging", "Discharging", "Not charging", "Full", …
+pub fn read_battery_status() -> Option<String> {
+    std::fs::read_to_string(battery_dir()?.join("status")).ok().map(|s| s.trim().to_string())
+}
+
 pub fn charge_limit_path() -> Option<PathBuf> {
     let p = battery_dir()?.join("charge_control_end_threshold");
     p.exists().then_some(p)
 }
 
+#[allow(dead_code)] // kept for the CLI/UI to read back current values
 pub fn read_charge_limit() -> Option<u8> {
     std::fs::read_to_string(charge_limit_path()?).ok()?.trim().parse().ok()
 }
@@ -212,6 +218,7 @@ pub fn cpu_boost_path() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+#[allow(dead_code)] // kept for the CLI/UI to read back current values
 pub fn read_cpu_boost() -> Option<bool> {
     std::fs::read_to_string(cpu_boost_path()?).ok().map(|s| s.trim() == "1")
 }
@@ -234,6 +241,7 @@ pub fn kbd_backlight_path() -> Option<PathBuf> {
     None
 }
 
+#[allow(dead_code)] // kept for the CLI/UI to read back current values
 pub fn read_kbd_backlight_pct() -> Option<u8> {
     let path = kbd_backlight_path()?;
     let max: u32 = std::fs::read_to_string(path.join("max_brightness")).ok()?.trim().parse().ok()?;
@@ -258,6 +266,7 @@ pub fn backlight_path() -> Option<PathBuf> {
     std::fs::read_dir("/sys/class/backlight").ok()?.flatten().next().map(|e| e.path())
 }
 
+#[allow(dead_code)] // kept for the CLI/UI to read back current values
 pub fn read_screen_brightness_pct() -> Option<u8> {
     let path = backlight_path()?;
     let max: u32 = std::fs::read_to_string(path.join("max_brightness")).ok()?.trim().parse().ok()?;

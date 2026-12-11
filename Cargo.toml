@@ -9,9 +9,10 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "2.0.0"
-license = "MIT"
-authors = ["Amrdeep Biswas"]
+version = "3.0.0"
+license = "GPL-3.0-only"
+authors = ["Amardeep Biswas"]
+repository = "https://github.com/Biswas005/omen-fan"
 
 [workspace.dependencies]
 anyhow = "1"

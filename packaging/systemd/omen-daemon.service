@@ -1,12 +1,18 @@
 [Unit]
-Description=OMEN Control Daemon
-After=multi-user.target
+Description=OMEN fan, lighting and CPU tuning daemon (omen-fan)
+Documentation=https://github.com/Biswas005/omen-fan
+After=systemd-modules-load.service
+Conflicts=omen-space-daemon.service
 
 [Service]
 Type=simple
-ExecStart=/var/usrlocal/bin/omen-daemon
-Restart=always
+ExecStart=@BINDIR@/omen-daemon
+# Clean stop/reboot/shutdown: clear the Ryzen-tuning crash marker. After a
+# freeze or hard reset it stays, and the daemon holds the tuning at next boot.
+ExecStopPost=-/bin/rm -f /var/lib/omen-fand/ryzen.armed
+Restart=on-failure
 RestartSec=2
+Environment=RUST_LOG=info
 
 [Install]
 WantedBy=multi-user.target
