@@ -58,13 +58,28 @@ sudo ./setup.sh
 ```
 
 `setup.sh` detects your distro (Arch/CachyOS, Debian/Ubuntu, Fedora,
-openSUSE), then:
+openSUSE) and first checks every requirement: what you already have is used
+as it is, and only what's missing gets installed.
 
-- builds the daemon, UI and CLI (installs Rust with rustup if needed);
+| Requirement | Used for | If missing |
+|---|---|---|
+| Rust ≥ 1.85, C compiler | building from git | rustup, `base-devel` / `build-essential` |
+| kernel headers, make, dkms | the hp-wmi / hp-omen-extra modules | your kernel's headers package, `dkms` |
+| clang + lld | modules on Clang-built kernels (CachyOS) | `clang lld llvm` |
+| `ryzenadj` (AMD) | Curve Optimizer, power limits | distro package → AUR (`ryzenadj`, `ryzenadj-git`) → built from source into `/usr/local/bin` |
+| `ryzen_smu` module (AMD) | lets ryzenadj reach the SMU without `iomem=relaxed` | only if ryzenadj can't reach the SMU: AUR `ryzen_smu-dkms-git`, or DKMS from github.com/amkillam/ryzen_smu |
+| taskset, curl | CO auto-tune, updates | `util-linux`, `curl` |
+
+To see the list without installing anything, run `./setup.sh check`. A
+`ryzenadj` you built yourself in your home folder is copied to `/usr/local/bin`
+so the root daemon never runs a file a normal user can change.
+
+Then it:
+
+- builds the daemon, UI and CLI;
 - installs the kernel modules with DKMS, using Clang automatically on
   Clang-built kernels such as CachyOS, and offers to enroll the DKMS key if
   Secure Boot is on;
-- installs `ryzenadj` on AMD CPUs (asks first);
 - offers to disable OMEN Space's daemon and driver, which would fight over the
   same hardware;
 - creates an `omen` group (members can use the app without sudo) and adds you;
@@ -83,7 +98,8 @@ run `sudo ./setup.sh` inside the folder (no Rust needed). Every push to
 ```sh
 sudo omen-fan-setup update             # git pull + rebuild, or latest release
 sudo omen-fan-setup auto-update on     # weekly check (systemd timer); "off" to stop
-omen-fan-setup status                  # versions, daemon, DKMS, timer
+omen-fan-setup status                  # versions, daemon, DKMS, timer, ryzenadj
+omen-fan-setup check                   # requirements: found (used) or missing
 sudo omen-fan-setup uninstall          # add --purge to delete settings too
 ```
 
@@ -150,13 +166,14 @@ while the laptop is off or in another OS. 100 % turns the limit off.
 ## Troubleshooting
 
 - **`omen-cli doctor`** lists the driver version, loaded modules, profile
-  choices, RGB LEDs and ryzenadj.
+  choices, RGB LEDs, the ryzenadj the daemon uses and the ryzen_smu module.
 - **DKMS build failed:** see `/var/lib/dkms/omen-fan-hp-wmi/<version>/build/make.log`.
   Missing headers are the usual cause (`linux-cachyos-headers` on CachyOS).
 - **Modules don't load with Secure Boot:** enroll DKMS's key with
   `sudo mokutil --import /var/lib/dkms/mok.pub` and reboot.
-- **Ryzen tuning unavailable:** install `ryzenadj`. Some kernels need the
-  `ryzen_smu` module or `iomem=relaxed` for ryzenadj to reach the SMU.
+- **Ryzen tuning unavailable:** run `sudo omen-fan-setup check`. It shows
+  whether ryzenadj is found and whether it reaches the SMU; `sudo
+  omen-fan-setup install` adds ryzenadj or the `ryzen_smu` module if needed.
 - **Permission denied in the app:** log out and back in (the `omen` group).
 
 ## How it fits together

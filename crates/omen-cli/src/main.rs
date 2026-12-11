@@ -377,9 +377,28 @@ fn doctor() {
         .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("hp::")).collect())
         .unwrap_or_default();
     row("RGB LEDs", (!leds.is_empty()).then(|| leds.join(" ")));
-    let ryzenadj = ["/usr/bin/ryzenadj", "/usr/local/bin/ryzenadj"].iter().find(|p| std::path::Path::new(p).exists());
-    row("ryzenadj", ryzenadj.map(|p| p.to_string()));
+    row("ryzenadj", daemon_ryzenadj());
+    row(
+        "ryzen_smu module",
+        read("/sys/kernel/ryzen_smu_drv/drv_version").map(|v| format!("loaded ({v})")),
+    );
     row("Daemon socket", std::path::Path::new(omen_core::SOCKET_PATH).exists().then(|| omen_core::SOCKET_PATH.to_string()));
+}
+
+/// The ryzenadj omen-daemon runs: setup's override first, then the same
+/// places the daemon searches.
+fn daemon_ryzenadj() -> Option<String> {
+    let dropin = "/etc/systemd/system/omen-daemon.service.d/ryzenadj.conf";
+    if let Some(p) = std::fs::read_to_string(dropin)
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Environment=OMEN_RYZENADJ=").map(str::to_string)))
+    {
+        return Some(format!("{p} (set by setup)"));
+    }
+    ["/usr/local/sbin/ryzenadj", "/usr/local/bin/ryzenadj", "/usr/sbin/ryzenadj", "/usr/bin/ryzenadj"]
+        .iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .map(|p| p.to_string())
 }
 
 fn print_curve(curve: &FanCurve) {

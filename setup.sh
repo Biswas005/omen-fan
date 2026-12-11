@@ -5,6 +5,7 @@
 #   sudo omen-fan-setup update      update to the latest version
 #   sudo omen-fan-setup uninstall   remove everything (add --purge for settings)
 #   omen-fan-setup status           show what is installed
+#   omen-fan-setup check            list requirements: found (used) or missing
 #   sudo omen-fan-setup auto-update on|off
 #
 # Flags: --yes (no questions), --quiet, --no-driver, --no-ryzenadj,
@@ -22,6 +23,14 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 YES=0 QUIET=0 NO_DRIVER=0 NO_RYZENADJ=0 PREBUILT=0 FORCE=0 PURGE=0
 CMD=""
 ARGS=()
+SRC_DIR="$SCRIPT_DIR"
+CHECK_ONLY=0      # `check`: report requirements, install nothing
+REQ_MISSING=()    # requirements that are missing (check) or failed to install
+APT_UPDATED=0
+RYZENADJ=""       # the ryzenadj omen-daemon will run
+# Where omen-daemon finds ryzenadj by itself (its own list + systemd's PATH).
+RYZENADJ_STD=(/usr/local/sbin/ryzenadj /usr/local/bin/ryzenadj /usr/sbin/ryzenadj /usr/bin/ryzenadj)
+RYZENADJ_DROPIN=/etc/systemd/system/omen-daemon.service.d/ryzenadj.conf
 
 # ---------------------------------------------------------------- helpers ---
 if [[ -t 1 ]]; then
@@ -34,6 +43,7 @@ ok()   { [[ $QUIET == 1 ]] || printf '%s ✓%s %s\n' "$C_G" "$C_R" "$*"; }
 warn() { printf '%s !%s %s\n' "$C_Y" "$C_R" "$*" >&2; }
 die()  { printf '%s ✗ %s%s\n' "$C_E" "$*" "$C_R" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+join_by() { local sep=$1 out=$2; shift 2 || return 0; for x in "$@"; do out+="$sep$x"; done; printf '%s' "$out"; }
 
 # ask "question" default(y|n) -> 0 for yes
 ask() {
@@ -55,7 +65,9 @@ need_root() {
 
 # The user that owns the build (never build Rust as root).
 build_user() {
-    if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
+    if [[ $EUID -ne 0 ]]; then
+        id -un
+    elif [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
         echo "$SUDO_USER"
     else
         stat -c %U "$SRC_DIR"
@@ -67,7 +79,7 @@ build_user() {
 as_user() {
     local u; u="$(build_user)"
     local cmd="export PATH=\"\$HOME/.cargo/bin:\$PATH\"; $1"
-    if [[ $u == root ]]; then bash -lc "$cmd"; else sudo -u "$u" -H bash -lc "$cmd"; fi
+    if [[ $u == root || $u == "$(id -un)" ]]; then bash -lc "$cmd"; else sudo -u "$u" -H bash -lc "$cmd"; fi
 }
 
 workspace_version() {
@@ -114,12 +126,45 @@ pkg_install() {
     log "Installing packages: $*"
     case "$(pkg_manager)" in
         pacman) pacman -S --needed --noconfirm "$@" ;;
-        apt) apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
+        apt)
+            [[ $APT_UPDATED == 1 ]] || { apt-get update -qq; APT_UPDATED=1; }
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
         dnf) dnf install -y -q "$@" ;;
         zypper) zypper --non-interactive install "$@" ;;
         *) warn "Unknown package manager; please install: $*"; return 1 ;;
     esac
 }
+
+# pkg_for PACMAN APT DNF ZYPPER -> the package name(s) for this distro
+pkg_for() {
+    case "$(pkg_manager)" in
+        pacman) echo "$1" ;; apt) echo "$2" ;; dnf) echo "$3" ;; zypper) echo "$4" ;;
+    esac
+}
+
+# Is a package in the distro's repositories?
+pkg_available() {
+    case "$(pkg_manager)" in
+        pacman) pacman -Si "$1" >/dev/null 2>&1 ;;
+        apt) apt-cache show "$1" >/dev/null 2>&1 ;;
+        dnf) dnf -q list --available "$1" >/dev/null 2>&1 ;;
+        zypper) zypper -q --non-interactive info "$1" 2>/dev/null | grep -q '^Name' ;;
+        *) return 1 ;;
+    esac
+}
+
+# Install an AUR package with the user's helper (paru or yay), if they have one.
+aur_install() {
+    local helper
+    [[ $(build_user) == root ]] && return 1   # AUR helpers refuse to run as root
+    for helper in paru yay; do
+        as_user "command -v $helper" >/dev/null 2>&1 || continue
+        as_user "$helper -S --needed --noconfirm $1" && return 0
+    done
+    return 1
+}
+
+clang_kernel() { grep -qi clang /proc/version; }
 
 # -------------------------------------------------------------- conflicts ---
 check_conflicts() {
@@ -150,27 +195,319 @@ check_conflicts() {
     done
 }
 
-# ------------------------------------------------------------------ build ---
-ensure_rust() {
-    local need="1.85"
-    local cur
+# ----------------------------------------------------------- requirements ---
+# Every requirement is checked first. Whatever is already installed is used
+# as it is; only what's missing gets installed (or, for `check`, listed).
+
+req_row() { # STATE LABEL DETAIL   STATE: ok | new | miss | warn | skip
+    local sym col
+    case $1 in
+        ok) [[ $QUIET == 1 ]] && return; sym="✓" col=$C_G ;;
+        new) sym="+" col=$C_O ;;
+        miss) sym="✗" col=$C_E ;;
+        warn) sym="!" col=$C_Y ;;
+        *) [[ $QUIET == 1 ]] && return; sym="–" col="" ;;
+    esac
+    printf '  %s%s%s %-15s %s\n' "$col" "$sym" "$C_R" "$2" "$3"
+}
+
+# Missing and we may not install (check mode): record it, return 1.
+req_missing() { # LABEL WHAT
+    REQ_MISSING+=("$1")
+    if [[ $CHECK_ONLY == 1 ]]; then req_row miss "$1" "missing → setup installs $2"
+    else req_row miss "$1" "could not install $2; install it yourself and rerun"; fi
+    return 1
+}
+
+# need_tool LABEL COMMAND PACMAN APT DNF ZYPPER
+need_tool() {
+    local label=$1 cmd=$2 pkg pkgs
+    if have "$cmd"; then req_row ok "$label" "$(command -v "$cmd")"; return 0; fi
+    pkg="$(pkg_for "$3" "$4" "$5" "$6")"
+    [[ $CHECK_ONLY == 1 || -z $pkg ]] && { req_missing "$label" "${pkg:-it}"; return; }
+    read -ra pkgs <<<"$pkg"
+    if pkg_install "${pkgs[@]}" && have "$cmd"; then
+        req_row new "$label" "installed ($pkg)"
+    else
+        req_missing "$label" "$pkg"
+    fi
+}
+
+req_rust() {
+    local need="1.85" cur where
     cur="$(as_user 'rustc --version 2>/dev/null' | awk '{print $2}')" || true
     if [[ -n $cur ]] && printf '%s\n%s\n' "$need" "$cur" | sort -V -C; then
+        where="$(as_user 'command -v rustc' 2>/dev/null)" || true
+        req_row ok "Rust" "rustc $cur ($where)"
+        return 0
+    fi
+    if [[ $CHECK_ONLY == 1 ]]; then
+        req_missing "Rust" "${cur:+a newer }Rust ≥ $need with rustup${cur:+ (found $cur)}"
         return
     fi
     if [[ -n $cur ]] && as_user 'command -v rustup' >/dev/null 2>&1; then
         log "Rust $cur is too old (need $need); updating with rustup"
-        as_user 'rustup update stable'
-        return
+        as_user 'rustup update stable' || { req_missing "Rust" "Rust ≥ $need"; return; }
+    else
+        log "Installing Rust (rustup) for user $(build_user)"
+        as_user 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal' ||
+            { req_missing "Rust" "rustup"; return; }
     fi
-    log "Installing Rust (rustup) for user $(build_user)"
-    have curl || pkg_install curl
-    as_user 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
+    req_row new "Rust" "rustc $(as_user 'rustc --version' | awk '{print $2}') (rustup)"
 }
 
+req_headers() {
+    local kver; kver="$(uname -r)"
+    if [[ -d /lib/modules/$kver/build ]]; then req_row ok "kernel headers" "$kver"; return 0; fi
+    local hp; hp="$(headers_pkg)"
+    [[ $CHECK_ONLY == 1 || -z $hp ]] && { req_missing "kernel headers" "${hp:-headers for $kver}"; return; }
+    pkg_install "$hp" || true
+    if [[ -d /lib/modules/$kver/build ]]; then req_row new "kernel headers" "installed ($hp)"
+    else req_missing "kernel headers" "$hp (or reboot into the newest kernel first)"; fi
+}
+
+req_clang() {
+    clang_kernel || return 0
+    if have clang && have ld.lld; then req_row ok "clang + lld" "$(command -v clang), kernel built with clang"; return 0; fi
+    [[ $CHECK_ONLY == 1 ]] && { req_missing "clang + lld" "clang lld llvm"; return; }
+    pkg_install clang lld llvm || true
+    if have clang && have ld.lld; then req_row new "clang + lld" "installed"
+    else req_missing "clang + lld" "clang lld llvm"; fi
+}
+
+req_dkms() {
+    if have dkms; then req_row ok "dkms" "$(dkms --version 2>/dev/null | head -1)"; return 0; fi
+    if [[ $CHECK_ONLY == 1 ]]; then req_row warn "dkms" "missing → setup installs dkms (without it: rebuild after each kernel update)"; return 0; fi
+    if pkg_install dkms && have dkms; then req_row new "dkms" "installed"
+    else req_row warn "dkms" "not available; modules are built for this kernel only"; fi
+}
+
+# ryzenadj --------------------------------------------------------------------
+find_ryzenadj() {
+    local p u home
+    for p in "${RYZENADJ_STD[@]}" /opt/*/ryzenadj /opt/*/bin/ryzenadj; do
+        [[ -f $p && -x $p ]] && { echo "$p"; return 0; }
+    done
+    p="$(command -v ryzenadj 2>/dev/null)" && [[ -n $p ]] && { echo "$p"; return 0; }
+    u="$(build_user)"
+    home="$(getent passwd "$u" | cut -d: -f6)"
+    for p in "$home/.local/bin/ryzenadj" "$home/bin/ryzenadj" "$home/.bin/ryzenadj"; do
+        [[ -f $p && -x $p ]] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+
+build_ryzenadj() {
+    log "Building ryzenadj from source (github.com/FlyGoat/RyzenAdj)"
+    local deps
+    deps="$(pkg_for "cmake pciutils git base-devel" "cmake libpci-dev git build-essential" \
+        "cmake pciutils-devel git gcc-c++ make" "cmake pciutils-devel git gcc-c++ make")"
+    [[ -n $deps ]] || { warn "Unknown distro: install ryzenadj from https://github.com/FlyGoat/RyzenAdj"; return 1; }
+    local pkgs; read -ra pkgs <<<"$deps"
+    pkg_install "${pkgs[@]}" || return 1
+    local tmp rc=0; tmp="$(mktemp -d)"
+    git clone -q --depth 1 https://github.com/FlyGoat/RyzenAdj "$tmp/RyzenAdj" &&
+        cmake -S "$tmp/RyzenAdj" -B "$tmp/build" -DCMAKE_BUILD_TYPE=Release >/dev/null &&
+        make -C "$tmp/build" -j"$(nproc)" >/dev/null &&
+        install -Dm755 "$tmp/build/ryzenadj" /usr/local/bin/ryzenadj || rc=1
+    rm -rf "$tmp"
+    return $rc
+}
+
+install_ryzenadj() {
+    case "$(pkg_manager)" in
+        pacman)
+            pkg_available ryzenadj && pkg_install ryzenadj && return 0
+            aur_install ryzenadj && return 0
+            aur_install ryzenadj-git && return 0 ;;
+        apt|dnf|zypper)
+            pkg_available ryzenadj && pkg_install ryzenadj && return 0 ;;
+    esac
+    build_ryzenadj
+}
+
+req_ryzenadj() {
+    [[ $NO_RYZENADJ == 1 ]] && { req_row skip "ryzenadj" "skipped (--no-ryzenadj)"; return 0; }
+    grep -q AuthenticAMD /proc/cpuinfo || { req_row skip "ryzenadj" "not needed (not an AMD CPU)"; return 0; }
+
+    if RYZENADJ="$(find_ryzenadj)"; then
+        # The daemon runs as root: never run a copy that a normal user can
+        # replace (judge the real file behind any symlink, and its folder).
+        local real; real="$(readlink -f "$RYZENADJ")"
+        if [[ $(stat -c %u "$real") != 0 || $(stat -c %u "$(dirname "$real")") != 0 ]]; then
+            if [[ $CHECK_ONLY == 1 ]]; then
+                req_row ok "ryzenadj" "$real (setup copies it to /usr/local/bin for the daemon)"
+                return 0
+            fi
+            rm -f /usr/local/bin/ryzenadj   # may be the symlink itself
+            install -Dm755 -o root -g root "$real" /usr/local/bin/ryzenadj
+            req_row ok "ryzenadj" "$real → copied to /usr/local/bin/ryzenadj (root-owned) for the daemon"
+            RYZENADJ=/usr/local/bin/ryzenadj
+        else
+            req_row ok "ryzenadj" "$RYZENADJ"
+        fi
+        return 0
+    fi
+
+    if [[ $CHECK_ONLY == 1 ]]; then req_missing "ryzenadj" "ryzenadj (distro package, AUR or source)"; return; fi
+    if ! ask "ryzenadj is missing (needed for Curve Optimizer and power limits). Install it?" y; then
+        req_row warn "ryzenadj" "not installed; CPU Tuning stays unavailable"
+        return 0
+    fi
+    if install_ryzenadj && RYZENADJ="$(find_ryzenadj)"; then
+        req_row new "ryzenadj" "installed: $RYZENADJ"
+    else
+        RYZENADJ=""
+        req_missing "ryzenadj" "ryzenadj (https://github.com/FlyGoat/RyzenAdj)"
+    fi
+}
+
+# SMU access: ryzenadj uses the ryzen_smu kernel module when it is loaded and
+# falls back to PCI + /dev/mem otherwise (blocked by lockdown/Secure Boot and
+# by kernels without iomem=relaxed).
+SMU_STATE="" SMU_DETAIL=""
+smu_probe() {
+    local out
+    out="$(timeout 15 "$RYZENADJ" -i 2>&1)" || true
+    local fam ver via="PCI + /dev/mem"
+    fam="$(grep -m1 '^CPU Family' <<<"$out" | cut -d: -f2 | xargs)" || true
+    ver="$(grep -m1 '^Version' <<<"$out" | cut -d: -f2 | xargs)" || true
+    grep -qi 'compatible ryzen_smu' <<<"$out" && [[ -d /sys/kernel/ryzen_smu_drv ]] && via="ryzen_smu module"
+    if grep -qiE 'unable to init|unable to get mp1|not writeable|failed to init' <<<"$out" || [[ -z $fam ]]; then
+        SMU_STATE=none
+        SMU_DETAIL="$(grep -m1 -iE 'not writeable|secure boot' <<<"$out" ||
+            grep -m1 -iE 'unable|fail' <<<"$out" || echo "no answer from ryzenadj")"
+    elif grep -q 'PM Table Version' <<<"$out"; then
+        SMU_STATE=full SMU_DETAIL="${fam} via ${via}${ver:+, ryzenadj $ver}"
+    else
+        # Settings go through the SMU mailbox; only the read-out table failed.
+        SMU_STATE=partial SMU_DETAIL="${fam} via ${via}${ver:+, ryzenadj $ver} (settings work, live readings don't)"
+    fi
+}
+
+ryzen_smu_autoload() {
+    grep -qsx 'ryzen_smu' /etc/modules-load.d/*.conf /usr/lib/modules-load.d/*.conf && return 0
+    echo ryzen_smu > /etc/modules-load.d/omen-fan-ryzen_smu.conf
+}
+
+install_ryzen_smu() {
+    case "$(pkg_manager)" in
+        pacman)
+            pkg_available ryzen_smu-dkms-git && pkg_install ryzen_smu-dkms-git && return 0
+            aur_install ryzen_smu-dkms-git && return 0 ;;
+    esac
+    have dkms && have make || return 1
+    have git || pkg_install git || return 1
+    log "Building ryzen_smu with DKMS (github.com/amkillam/ryzen_smu)"
+    local v
+    for v in $(dkms status 2>/dev/null | awk -F'[/,: ]+' '$1=="ryzen_smu"{print $2}' | sort -u); do
+        dkms remove "ryzen_smu/$v" --all >/dev/null 2>&1 || true   # a broken earlier attempt
+    done
+    local tmp rc=0; tmp="$(mktemp -d)"
+    git clone -q --depth 1 https://github.com/amkillam/ryzen_smu "$tmp/ryzen_smu" || rc=1
+    if [[ $rc == 0 ]]; then
+        if clang_kernel; then (cd "$tmp/ryzen_smu" && LLVM=1 make dkms-install) || rc=1
+        else (cd "$tmp/ryzen_smu" && make dkms-install) || rc=1; fi
+    fi
+    rm -rf "$tmp"
+    return $rc
+}
+
+load_ryzen_smu() { # MESSAGE-ON-SUCCESS
+    if modprobe ryzen_smu 2>/dev/null; then
+        req_row new "ryzen_smu" "$1"
+    else
+        req_row warn "ryzen_smu" "installed; loads after a reboot (with Secure Boot on, after DKMS's key is enrolled)"
+    fi
+}
+
+req_smu() {
+    [[ -n $RYZENADJ ]] || return 0
+    if [[ $EUID -ne 0 ]]; then
+        local m="not loaded"; [[ -d /sys/kernel/ryzen_smu_drv ]] && m="loaded"
+        req_row skip "SMU access" "run as root to test (ryzen_smu module $m)"
+        return 0
+    fi
+    smu_probe
+    if [[ $SMU_STATE == full ]]; then
+        [[ -d /sys/kernel/ryzen_smu_drv ]] && [[ $CHECK_ONLY == 0 ]] && ryzen_smu_autoload
+        req_row ok "SMU access" "$SMU_DETAIL"
+        return 0
+    fi
+
+    # Not (fully) reachable: the ryzen_smu module is the fix.
+    if [[ ! -d /sys/kernel/ryzen_smu_drv ]]; then
+        if modinfo ryzen_smu >/dev/null 2>&1; then
+            if [[ $CHECK_ONLY == 1 ]]; then req_row warn "SMU access" "$SMU_DETAIL — ryzen_smu is installed but not loaded; setup loads it"; return 0; fi
+            ryzen_smu_autoload
+            load_ryzen_smu "loaded"
+        elif [[ $CHECK_ONLY == 1 ]]; then
+            req_row warn "SMU access" "${SMU_DETAIL} — setup installs the ryzen_smu module"
+            return 0
+        elif ask "ryzenadj can't fully reach the SMU. Install the ryzen_smu kernel module?" y; then
+            if install_ryzen_smu; then
+                ryzen_smu_autoload
+                load_ryzen_smu "installed and loaded"
+            else
+                req_row warn "ryzen_smu" "could not install it (see github.com/amkillam/ryzen_smu)"
+            fi
+        fi
+        smu_probe
+    fi
+    case $SMU_STATE in
+        full) req_row ok "SMU access" "$SMU_DETAIL" ;;
+        partial) req_row warn "SMU access" "$SMU_DETAIL" ;;
+        *) req_row warn "SMU access" "$SMU_DETAIL — CPU Tuning won't work; the ryzen_smu module or the iomem=relaxed boot option fixes it" ;;
+    esac
+}
+
+# Point omen-daemon at a ryzenadj outside its own search path.
+ryzenadj_dropin() {
+    local p
+    if [[ -z $RYZENADJ ]]; then rm -f "$RYZENADJ_DROPIN"; return; fi
+    for p in "${RYZENADJ_STD[@]}"; do
+        [[ $RYZENADJ == "$p" ]] && { rm -f "$RYZENADJ_DROPIN"; return; }
+    done
+    install -d "$(dirname "$RYZENADJ_DROPIN")"
+    printf '[Service]\nEnvironment=OMEN_RYZENADJ=%s\n' "$RYZENADJ" > "$RYZENADJ_DROPIN"
+}
+
+check_requirements() {
+    log "Checking requirements (anything already installed is used as it is)"
+    if have systemctl; then req_row ok "systemd" "$(systemctl --version | head -1)"
+    else REQ_MISSING+=("systemd"); req_row miss "systemd" "omen-fan needs systemd"; fi
+    req_row ok "package manager" "$(pkg_manager)"
+    need_tool "taskset" taskset util-linux util-linux util-linux util-linux || true
+    need_tool "curl" curl curl curl curl curl || true
+    if [[ $PREBUILT == 0 ]]; then
+        need_tool "C compiler" cc base-devel build-essential "gcc make" "gcc make" || true
+        req_rust || true
+    fi
+    if [[ $NO_DRIVER == 1 ]]; then
+        req_row skip "kernel modules" "skipped (--no-driver)"
+    elif is_ostree; then
+        req_row skip "kernel modules" "immutable system: the distro's hp-wmi is used"
+    else
+        req_headers || true
+        need_tool "make" make make make make make || true
+        req_clang || true
+        req_dkms || true
+    fi
+    req_ryzenadj || true
+    req_smu || true
+
+    [[ $CHECK_ONLY == 1 ]] && return 0
+    local hard=()
+    local r
+    for r in "${REQ_MISSING[@]}"; do
+        case $r in ryzenadj|taskset|curl) ;; *) hard+=("$r") ;; esac
+    done
+    [[ ${#hard[@]} -eq 0 ]] || die "missing requirements: $(join_by ', ' "${hard[@]}")"
+}
+
+# ------------------------------------------------------------------ build ---
 build_binaries() {
     if [[ $PREBUILT == 1 ]]; then return; fi
-    ensure_rust
     log "Building omen-fan $(workspace_version "$SRC_DIR") (release)"
     as_user "cd '$SRC_DIR' && cargo build --release --workspace"
     ok "Build finished"
@@ -222,18 +559,7 @@ install_driver() {
     local ver; ver="$(workspace_version "$SRC_DIR")"
     local kver; kver="$(uname -r)"
 
-    if [[ ! -d /lib/modules/$kver/build ]]; then
-        local hp; hp="$(headers_pkg)"
-        [[ -n $hp ]] && pkg_install "$hp" || true
-    fi
     [[ -d /lib/modules/$kver/build ]] || die "kernel headers for $kver are missing; install them and rerun"
-    grep -qi clang /proc/version && { have clang && have ld.lld || pkg_install clang lld llvm || true; }
-
-    if ! have dkms; then
-        case "$(pkg_manager)" in
-            pacman|apt|dnf|zypper) pkg_install dkms || true ;;
-        esac
-    fi
 
     if have dkms; then
         log "Installing kernel modules with DKMS ($DKMS_NAME $ver)"
@@ -258,7 +584,7 @@ install_driver() {
         cp "$SRC_DIR"/driver/{hp-wmi.c,hp-omen-extra.c,Kbuild} "$tmp/"
         sed -i "s/MODULE_VERSION(\"[^\"]*\")/MODULE_VERSION(\"$ver\")/" "$tmp/hp-wmi.c"
         local llvm=()
-        grep -qi clang /proc/version && llvm=(LLVM=1)
+        clang_kernel && llvm=(LLVM=1)
         make "${llvm[@]}" -C "/lib/modules/$kver/build" M="$tmp" modules >/dev/null
         install -Dm644 "$tmp/hp-wmi.ko" "/lib/modules/$kver/updates/omen-fan/hp-wmi.ko"
         install -Dm644 "$tmp/hp-omen-extra.ko" "/lib/modules/$kver/updates/omen-fan/hp-omen-extra.ko"
@@ -292,40 +618,6 @@ reload_modules() {
     else
         warn "hp-wmi is busy; the new modules load at the next reboot."
     fi
-}
-
-install_ryzenadj() {
-    [[ $NO_RYZENADJ == 1 ]] && return
-    grep -q AuthenticAMD /proc/cpuinfo || return 0
-    have ryzenadj && return 0
-    ask "Install ryzenadj for Curve Optimizer and power limits?" y || return 0
-
-    case "$(pkg_manager)" in
-        pacman)
-            pacman -S --needed --noconfirm ryzenadj 2>/dev/null && return
-            local helper
-            for helper in paru yay; do
-                if as_user "command -v $helper" >/dev/null 2>&1; then
-                    as_user "$helper -S --needed --noconfirm ryzenadj-git" && return
-                fi
-            done ;;
-    esac
-
-    log "Building ryzenadj from source"
-    case "$(pkg_manager)" in
-        pacman) pkg_install cmake pciutils git base-devel ;;
-        apt) pkg_install cmake libpci-dev git build-essential ;;
-        dnf) pkg_install cmake pciutils-devel git gcc-c++ make ;;
-        zypper) pkg_install cmake pciutils-devel git gcc-c++ make ;;
-        *) warn "Install ryzenadj manually: https://github.com/FlyGoat/RyzenAdj"; return ;;
-    esac
-    local tmp; tmp="$(mktemp -d)"
-    git clone -q --depth 1 https://github.com/FlyGoat/RyzenAdj "$tmp/RyzenAdj"
-    cmake -S "$tmp/RyzenAdj" -B "$tmp/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
-    make -C "$tmp/build" -j"$(nproc)" >/dev/null
-    install -Dm755 "$tmp/build/ryzenadj" /usr/local/bin/ryzenadj
-    rm -rf "$tmp"
-    ok "ryzenadj installed to /usr/local/bin"
 }
 
 setup_group() {
@@ -368,11 +660,12 @@ cmd_install() {
 
     log "${C_B}omen-fan $(workspace_version "$SRC_DIR")${C_R} → $(pkg_manager), kernel $(uname -r)"
     check_conflicts
+    check_requirements
     build_binaries
     systemctl stop omen-daemon.service 2>/dev/null || true
     install_driver
-    install_ryzenadj
     install_files "$bindir"
+    ryzenadj_dropin
     setup_group
     write_conf "$bindir" "$mode"
 
@@ -455,6 +748,7 @@ cmd_uninstall() {
 
     systemctl disable --now omen-fan-update.timer omen-daemon.service 2>/dev/null || true
     rm -f /etc/systemd/system/{omen-daemon.service,omen-fan-update.service,omen-fan-update.timer}
+    rm -rf /etc/systemd/system/omen-daemon.service.d
     pkill -x omen-tray 2>/dev/null || true
     rm -f "$bindir"/{omen-cli,omen-daemon,omen-ui,omen-tray,omen-fan-setup}
     rm -f /home/*/.config/autostart/omen-tray.desktop
@@ -477,6 +771,7 @@ cmd_uninstall() {
         rm -f "$CONF"
     fi
     ok "omen-fan removed. Reboot to go back to the stock hp-wmi driver and CPU settings."
+    log "Kept shared tools it may have installed (ryzenadj, ryzen_smu, dkms, Rust); remove them with your package manager if you like."
 }
 
 # ----------------------------------------------------------------- status ---
@@ -490,7 +785,30 @@ cmd_status() {
     printf '%-18s %s\n' "auto-update" "$au"
     printf '%-18s %s\n' "hp-wmi loaded" "$(cat /sys/module/hp_wmi/version 2>/dev/null || echo 'stock/in-tree')"
     have dkms && printf '%-18s %s\n' "dkms" "$(dkms status 2>/dev/null | grep "^$DKMS_NAME" | tr '\n' ' ')"
-    printf '%-18s %s\n' "ryzenadj" "$(command -v ryzenadj || echo 'not installed')"
+    local adj; adj="$(find_ryzenadj 2>/dev/null)" || adj="not installed"
+    [[ -f $RYZENADJ_DROPIN ]] && adj="$(sed -n 's/^Environment=OMEN_RYZENADJ=//p' "$RYZENADJ_DROPIN") (set for the daemon)"
+    printf '%-18s %s\n' "ryzenadj" "$adj"
+    local smu="not loaded"
+    [[ -d /sys/kernel/ryzen_smu_drv ]] && smu="loaded ($(cat /sys/kernel/ryzen_smu_drv/drv_version 2>/dev/null || echo '?'))"
+    modinfo ryzen_smu >/dev/null 2>&1 || [[ -d /sys/kernel/ryzen_smu_drv ]] || smu="not installed"
+    printf '%-18s %s\n' "ryzen_smu" "$smu"
+}
+
+cmd_check() {
+    CHECK_ONLY=1
+    if [[ -f $CONF ]]; then
+        grep -q '^MODE=release' "$CONF" && PREBUILT=1
+        local src; src="$(grep -m1 '^SRC_DIR=' "$CONF" | cut -d= -f2)"
+        [[ -n $src && -d $src ]] && SRC_DIR="$src"
+    fi
+    [[ ! -d $SRC_DIR/crates && -x $SRC_DIR/omen-daemon ]] && PREBUILT=1
+    check_requirements
+    echo
+    if [[ ${#REQ_MISSING[@]} -eq 0 ]]; then
+        ok "Everything needed is already installed; setup will use it."
+    else
+        warn "Missing: $(join_by ', ' "${REQ_MISSING[@]}"). 'sudo ./setup.sh' installs them."
+    fi
 }
 
 cmd_auto_update() {
@@ -503,7 +821,7 @@ cmd_auto_update() {
 }
 
 usage() {
-    sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # ------------------------------------------------------------------- main ---
@@ -536,7 +854,8 @@ case "$CMD" in
     update) cmd_update ;;
     uninstall|remove) cmd_uninstall ;;
     status) cmd_status ;;
+    check|doctor) cmd_check ;;
     auto-update) cmd_auto_update ;;
     help) usage ;;
-    *) die "unknown command '$CMD' (install, update, uninstall, status, auto-update)" ;;
+    *) die "unknown command '$CMD' (install, update, uninstall, status, check, auto-update)" ;;
 esac

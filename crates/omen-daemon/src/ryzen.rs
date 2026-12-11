@@ -42,11 +42,27 @@ fn find_ryzenadj() -> Option<PathBuf> {
     let from_path = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).map(|d| d.join("ryzenadj")).collect::<Vec<_>>())
         .unwrap_or_default();
-    ["/usr/bin/ryzenadj", "/usr/local/bin/ryzenadj", "/usr/sbin/ryzenadj"]
+    // Same order as setup.sh and systemd's PATH: a local build wins.
+    ["/usr/local/sbin/ryzenadj", "/usr/local/bin/ryzenadj", "/usr/sbin/ryzenadj", "/usr/bin/ryzenadj"]
         .iter()
         .map(PathBuf::from)
         .chain(from_path)
         .find(|p| p.is_file())
+}
+
+/// The most useful line of a failed ryzenadj run, plus what fixes it.
+fn smu_error(text: &str) -> String {
+    let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines()
+        .find(|l| l.contains("not writeable") || l.contains("secure boot"))
+        .or_else(|| lines().find(|l| l.contains("Unable to init")))
+        .or_else(|| lines().next())
+        .unwrap_or("no output");
+    if Path::new("/sys/kernel/ryzen_smu_drv").exists() {
+        line.to_string()
+    } else {
+        format!("{line}. The ryzen_smu kernel module fixes this: sudo omen-fan-setup install sets it up")
+    }
 }
 
 fn is_amd() -> bool {
@@ -230,8 +246,7 @@ impl Ryzen {
         tracing::info!("ryzenadj {}: {}", args.join(" "), text.trim().replace('\n', " | "));
         let lines = parse_output(&text);
         if lines.is_empty() && !out.status.success() {
-            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output");
-            bail!("ryzenadj couldn't reach the SMU: {first}");
+            bail!("ryzenadj couldn't reach the SMU: {}", smu_error(&text));
         }
         Ok(lines)
     }
@@ -385,6 +400,14 @@ mod tests {
         assert_eq!(co_field(-30), 0xFFFE2);
         assert_eq!(co_per_core_arg(3, -20), (3 << 20) | 0xFFFEC);
         assert_eq!(co_per_core_arg(0, 0), 0);
+    }
+
+    #[test]
+    fn smu_error_picks_the_useful_line() {
+        let out = "pcilib: sysfs_write: write failed: Operation not permitted\nPCI Bus is not writeable, check secure boot\nUnable to init ryzenadj\n";
+        assert!(smu_error(out).starts_with("PCI Bus is not writeable, check secure boot"));
+        assert!(smu_error("Unable to init ryzenadj\n").starts_with("Unable to init ryzenadj"));
+        assert!(smu_error("").starts_with("no output"));
     }
 
     #[test]
