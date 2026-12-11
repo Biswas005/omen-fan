@@ -2520,7 +2520,7 @@ dependencies = [
 
 [[package]]
 name = "omen-cli"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "omen-core",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "omen-core"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "omen-daemon"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "omen-ui"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "eframe",

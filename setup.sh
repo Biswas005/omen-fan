@@ -1,0 +1,539 @@
+#!/usr/bin/env bash
+# omen-fan all-in-one installer and updater.
+#
+#   sudo ./setup.sh                 install (or reinstall) from this folder
+#   sudo omen-fan-setup update      update to the latest version
+#   sudo omen-fan-setup uninstall   remove everything (add --purge for settings)
+#   omen-fan-setup status           show what is installed
+#   sudo omen-fan-setup auto-update on|off
+#
+# Flags: --yes (no questions), --quiet, --no-driver, --no-ryzenadj,
+#        --prebuilt (use binaries next to this script), --force, --purge
+set -Eeuo pipefail
+
+REPO="Biswas005/omen-fan"
+DKMS_NAME="omen-fan-hp-wmi"
+CONF_DIR="/etc/omen-fan"
+CONF="$CONF_DIR/install.conf"
+STATE_DIR="/var/lib/omen-fand"
+TARBALL="omen-fan-x86_64-unknown-linux-gnu.tar.gz"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+YES=0 QUIET=0 NO_DRIVER=0 NO_RYZENADJ=0 PREBUILT=0 FORCE=0 PURGE=0
+CMD=""
+ARGS=()
+
+# ---------------------------------------------------------------- helpers ---
+if [[ -t 1 ]]; then
+    C_R=$'\e[0m' C_B=$'\e[1m' C_O=$'\e[38;5;209m' C_G=$'\e[38;5;114m' C_Y=$'\e[38;5;221m' C_E=$'\e[38;5;203m'
+else
+    C_R="" C_B="" C_O="" C_G="" C_Y="" C_E=""
+fi
+log()  { [[ $QUIET == 1 ]] || printf '%s==>%s %s\n' "$C_O" "$C_R" "$*"; }
+ok()   { [[ $QUIET == 1 ]] || printf '%s ✓%s %s\n' "$C_G" "$C_R" "$*"; }
+warn() { printf '%s !%s %s\n' "$C_Y" "$C_R" "$*" >&2; }
+die()  { printf '%s ✗ %s%s\n' "$C_E" "$*" "$C_R" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ask "question" default(y|n) -> 0 for yes
+ask() {
+    local q="$1" def="${2:-n}" reply
+    if [[ $YES == 1 ]]; then [[ $def == y ]]; return; fi
+    if [[ ! -t 0 ]]; then [[ $def == y ]]; return; fi
+    local hint="[y/N]"; [[ $def == y ]] && hint="[Y/n]"
+    read -r -p "$C_B?$C_R $q $hint " reply || reply=""
+    reply="${reply:-$def}"
+    [[ ${reply,,} == y* ]]
+}
+
+need_root() {
+    if [[ $EUID -ne 0 ]]; then
+        have sudo || die "run this as root"
+        exec sudo --preserve-env=HOME "$0" "$CMD" "${ARGS[@]}"
+    fi
+}
+
+# The user that owns the build (never build Rust as root).
+build_user() {
+    if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
+        echo "$SUDO_USER"
+    else
+        stat -c %U "$SRC_DIR"
+    fi
+}
+
+# Run as the build user with rustup's cargo on PATH (fish/zsh users don't
+# get it from a bash login shell).
+as_user() {
+    local u; u="$(build_user)"
+    local cmd="export PATH=\"\$HOME/.cargo/bin:\$PATH\"; $1"
+    if [[ $u == root ]]; then bash -lc "$cmd"; else sudo -u "$u" -H bash -lc "$cmd"; fi
+}
+
+workspace_version() {
+    grep -m1 '^version' "$1/Cargo.toml" | cut -d'"' -f2
+}
+
+installed_version() {
+    [[ -f $CONF ]] && grep -m1 '^VERSION=' "$CONF" | cut -d= -f2 || true
+}
+
+load_conf() {
+    [[ -f $CONF ]] || die "omen-fan is not installed (no $CONF). Run setup.sh from a checkout first."
+    # shellcheck disable=SC1090
+    source "$CONF"
+}
+
+is_ostree() { [[ -f /run/ostree-booted ]]; }
+
+pkg_manager() {
+    if is_ostree; then echo ostree
+    elif have pacman; then echo pacman
+    elif have apt-get; then echo apt
+    elif have dnf; then echo dnf
+    elif have zypper; then echo zypper
+    else echo unknown
+    fi
+}
+
+# Kernel headers package for the running kernel.
+headers_pkg() {
+    local kver; kver="$(uname -r)"
+    case "$(pkg_manager)" in
+        pacman)
+            local base="/usr/lib/modules/$kver/pkgbase"
+            if [[ -f $base ]]; then echo "$(cat "$base")-headers"; else echo linux-headers; fi ;;
+        apt) echo "linux-headers-$kver" ;;
+        dnf) echo "kernel-devel-$kver" ;;
+        zypper) echo kernel-default-devel ;;
+    esac
+}
+
+pkg_install() {
+    [[ $# -gt 0 ]] || return 0
+    log "Installing packages: $*"
+    case "$(pkg_manager)" in
+        pacman) pacman -S --needed --noconfirm "$@" ;;
+        apt) apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
+        dnf) dnf install -y -q "$@" ;;
+        zypper) zypper --non-interactive install "$@" ;;
+        *) warn "Unknown package manager; please install: $*"; return 1 ;;
+    esac
+}
+
+# -------------------------------------------------------------- conflicts ---
+check_conflicts() {
+    if systemctl is-enabled --quiet omen-space-daemon.service 2>/dev/null ||
+        systemctl is-active --quiet omen-space-daemon.service 2>/dev/null; then
+        warn "OMEN Space's daemon is enabled. Two daemons fighting over the fans and profiles is a bad idea."
+        if ask "Disable omen-space-daemon.service?" y; then
+            systemctl disable --now omen-space-daemon.service || true
+            ok "omen-space-daemon disabled (re-enable with: systemctl enable --now omen-space-daemon)"
+        fi
+    fi
+    if have dkms && dkms status 2>/dev/null | grep -q '^hp-omen-extra'; then
+        warn "OMEN Space's DKMS driver (hp-omen-extra) is installed; it ships its own hp-wmi.ko."
+        if ask "Remove it so omen-fan's drivers are used?" y; then
+            local v
+            for v in $(dkms status 2>/dev/null | awk -F'[/,: ]+' '/^hp-omen-extra/{print $2}' | sort -u); do
+                dkms remove "hp-omen-extra/$v" --all || true
+            done
+            ok "Removed OMEN Space's DKMS driver"
+        fi
+    fi
+    # Modules from the old omen-fan install.sh (no DKMS).
+    local old
+    for old in /lib/modules/*/updates/hp-wmi.ko; do
+        [[ -e $old ]] || continue
+        log "Removing old manually installed module $old"
+        rm -f "$old"
+    done
+}
+
+# ------------------------------------------------------------------ build ---
+ensure_rust() {
+    local need="1.85"
+    local cur
+    cur="$(as_user 'rustc --version 2>/dev/null' | awk '{print $2}')" || true
+    if [[ -n $cur ]] && printf '%s\n%s\n' "$need" "$cur" | sort -V -C; then
+        return
+    fi
+    if [[ -n $cur ]] && as_user 'command -v rustup' >/dev/null 2>&1; then
+        log "Rust $cur is too old (need $need); updating with rustup"
+        as_user 'rustup update stable'
+        return
+    fi
+    log "Installing Rust (rustup) for user $(build_user)"
+    have curl || pkg_install curl
+    as_user 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
+}
+
+build_binaries() {
+    if [[ $PREBUILT == 1 ]]; then return; fi
+    ensure_rust
+    log "Building omen-fan $(workspace_version "$SRC_DIR") (release)"
+    as_user "cd '$SRC_DIR' && cargo build --release --workspace"
+    ok "Build finished"
+}
+
+find_binary() {
+    local name="$1"
+    for p in "$SRC_DIR/$name" "$SRC_DIR/target/release/$name"; do
+        [[ -x $p ]] && { echo "$p"; return; }
+    done
+    die "binary '$name' not found (looked in $SRC_DIR and target/release)"
+}
+
+# ---------------------------------------------------------------- install ---
+install_files() {
+    local bindir="$1"
+    log "Installing binaries to $bindir"
+    for b in omen-cli omen-daemon omen-ui; do
+        install -Dm755 "$(find_binary "$b")" "$bindir/$b"
+    done
+    install -Dm755 "$SRC_DIR/setup.sh" "$bindir/omen-fan-setup"
+
+    local unitdir=/etc/systemd/system
+    for u in omen-daemon.service omen-fan-update.service omen-fan-update.timer; do
+        sed "s|@BINDIR@|$bindir|g" "$SRC_DIR/packaging/systemd/$u" > "$unitdir/$u"
+        chmod 644 "$unitdir/$u"
+    done
+    # Units from older omen-fan versions.
+    rm -f /usr/lib/systemd/system/omen-daemon.service
+
+    sed "s|@BINDIR@|$bindir|g" "$SRC_DIR/packaging/desktop/omen-fan.desktop" > /usr/share/applications/omen-fan.desktop
+    chmod 644 /usr/share/applications/omen-fan.desktop
+    rm -f /usr/share/applications/omen-ui.desktop
+    install -Dm644 "$SRC_DIR/crates/omen-ui/assets/omen.svg" /usr/share/icons/hicolor/scalable/apps/omen-fan.svg 2>/dev/null ||
+        install -Dm644 "$SRC_DIR/omen.svg" /usr/share/icons/hicolor/scalable/apps/omen-fan.svg 2>/dev/null || true
+    have gtk-update-icon-cache && gtk-update-icon-cache -q /usr/share/icons/hicolor 2>/dev/null || true
+
+    install -Dm644 "$SRC_DIR/packaging/modules-load.conf" /etc/modules-load.d/omen-fan.conf
+    ok "Files installed"
+}
+
+install_driver() {
+    [[ $NO_DRIVER == 1 ]] && { warn "Skipping kernel modules (--no-driver)"; return; }
+    if is_ostree; then
+        warn "Immutable system (ostree): kernel modules can't be installed into /lib/modules."
+        warn "The daemon still works with your distro's hp-wmi; RGB and some features need the modules."
+        return
+    fi
+    local ver; ver="$(workspace_version "$SRC_DIR")"
+    local kver; kver="$(uname -r)"
+
+    if [[ ! -d /lib/modules/$kver/build ]]; then
+        local hp; hp="$(headers_pkg)"
+        [[ -n $hp ]] && pkg_install "$hp" || true
+    fi
+    [[ -d /lib/modules/$kver/build ]] || die "kernel headers for $kver are missing; install them and rerun"
+    grep -qi clang /proc/version && { have clang && have ld.lld || pkg_install clang lld llvm || true; }
+
+    if ! have dkms; then
+        case "$(pkg_manager)" in
+            pacman|apt|dnf|zypper) pkg_install dkms || true ;;
+        esac
+    fi
+
+    if have dkms; then
+        log "Installing kernel modules with DKMS ($DKMS_NAME $ver)"
+        local src="/usr/src/$DKMS_NAME-$ver"
+        local v
+        for v in $(dkms status 2>/dev/null | awk -F'[/,: ]+' -v n="$DKMS_NAME" '$1==n{print $2}' | sort -u); do
+            dkms remove "$DKMS_NAME/$v" --all >/dev/null 2>&1 || true
+        done
+        rm -rf "$src"
+        install -d "$src"
+        cp "$SRC_DIR"/driver/{hp-wmi.c,hp-omen-extra.c,Kbuild} "$src/"
+        sed "s/@VERSION@/$ver/" "$SRC_DIR/driver/dkms.conf" > "$src/dkms.conf"
+        sed -i "s/MODULE_VERSION(\"[^\"]*\")/MODULE_VERSION(\"$ver\")/" "$src/hp-wmi.c"
+        dkms add -m "$DKMS_NAME" -v "$ver" >/dev/null || die "dkms add failed"
+        if ! dkms install -m "$DKMS_NAME" -v "$ver" -k "$kver" --force; then
+            die "DKMS build failed; see /var/lib/dkms/$DKMS_NAME/$ver/build/make.log"
+        fi
+        ok "Kernel modules installed (rebuilt automatically on kernel updates)"
+    else
+        warn "DKMS not available; building for the running kernel only ($kver)"
+        local tmp; tmp="$(mktemp -d)"
+        cp "$SRC_DIR"/driver/{hp-wmi.c,hp-omen-extra.c,Kbuild} "$tmp/"
+        sed -i "s/MODULE_VERSION(\"[^\"]*\")/MODULE_VERSION(\"$ver\")/" "$tmp/hp-wmi.c"
+        local llvm=()
+        grep -qi clang /proc/version && llvm=(LLVM=1)
+        make "${llvm[@]}" -C "/lib/modules/$kver/build" M="$tmp" modules >/dev/null
+        install -Dm644 "$tmp/hp-wmi.ko" "/lib/modules/$kver/updates/omen-fan/hp-wmi.ko"
+        install -Dm644 "$tmp/hp-omen-extra.ko" "/lib/modules/$kver/updates/omen-fan/hp-omen-extra.ko"
+        rm -rf "$tmp"
+        depmod -a "$kver"
+        warn "Rerun 'sudo omen-fan-setup install' after each kernel update."
+    fi
+
+    secure_boot_hint
+    reload_modules
+}
+
+secure_boot_hint() {
+    have mokutil || return 0
+    mokutil --sb-state 2>/dev/null | grep -qi 'enabled' || return 0
+    local key=/var/lib/dkms/mok.pub
+    if [[ -f $key ]] && ! mokutil --test-key "$key" 2>/dev/null | grep -qi 'already enrolled'; then
+        warn "Secure Boot is on and DKMS's signing key is not enrolled yet."
+        if ask "Enroll it now? (you set a one-time password and confirm it at next boot)" y; then
+            mokutil --import "$key" && warn "Reboot and choose 'Enroll MOK' in the blue screen to finish."
+        fi
+    fi
+}
+
+reload_modules() {
+    log "Loading the new modules"
+    modprobe -r hp_omen_extra 2>/dev/null || true
+    if modprobe -r hp_wmi 2>/dev/null && modprobe hp_wmi; then
+        modprobe hp_omen_extra 2>/dev/null || true
+        ok "hp-wmi $(cat /sys/module/hp_wmi/version 2>/dev/null || echo '?') loaded"
+    else
+        warn "hp-wmi is busy; the new modules load at the next reboot."
+    fi
+}
+
+install_ryzenadj() {
+    [[ $NO_RYZENADJ == 1 ]] && return
+    grep -q AuthenticAMD /proc/cpuinfo || return 0
+    have ryzenadj && return 0
+    ask "Install ryzenadj for Curve Optimizer and power limits?" y || return 0
+
+    case "$(pkg_manager)" in
+        pacman)
+            pacman -S --needed --noconfirm ryzenadj 2>/dev/null && return
+            local helper
+            for helper in paru yay; do
+                if as_user "command -v $helper" >/dev/null 2>&1; then
+                    as_user "$helper -S --needed --noconfirm ryzenadj-git" && return
+                fi
+            done ;;
+    esac
+
+    log "Building ryzenadj from source"
+    case "$(pkg_manager)" in
+        pacman) pkg_install cmake pciutils git base-devel ;;
+        apt) pkg_install cmake libpci-dev git build-essential ;;
+        dnf) pkg_install cmake pciutils-devel git gcc-c++ make ;;
+        zypper) pkg_install cmake pciutils-devel git gcc-c++ make ;;
+        *) warn "Install ryzenadj manually: https://github.com/FlyGoat/RyzenAdj"; return ;;
+    esac
+    local tmp; tmp="$(mktemp -d)"
+    git clone -q --depth 1 https://github.com/FlyGoat/RyzenAdj "$tmp/RyzenAdj"
+    cmake -S "$tmp/RyzenAdj" -B "$tmp/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
+    make -C "$tmp/build" -j"$(nproc)" >/dev/null
+    install -Dm755 "$tmp/build/ryzenadj" /usr/local/bin/ryzenadj
+    rm -rf "$tmp"
+    ok "ryzenadj installed to /usr/local/bin"
+}
+
+setup_group() {
+    groupadd -f omen
+    local u; u="$(build_user)"
+    if [[ $u != root ]] && ! id -nG "$u" | tr ' ' '\n' | grep -qx omen; then
+        usermod -aG omen "$u"
+        warn "Added $u to the 'omen' group. Log out and back in before using omen-ui/omen-cli."
+    fi
+}
+
+write_conf() {
+    local bindir="$1" mode="$2"
+    install -d "$CONF_DIR"
+    cat > "$CONF" <<EOF
+# Written by omen-fan setup.sh. Used by 'omen-fan-setup update'.
+VERSION=$(workspace_version "$SRC_DIR")
+SRC_DIR=$SRC_DIR
+MODE=$mode
+BINDIR=$bindir
+EOF
+}
+
+cmd_install() {
+    need_root
+    SRC_DIR="$SCRIPT_DIR"
+    [[ -f $SRC_DIR/Cargo.toml ]] || die "run setup.sh from the omen-fan folder"
+    local bindir=/usr/bin
+    is_ostree && bindir=/usr/local/bin
+    local mode=release
+    [[ -d $SRC_DIR/.git ]] && mode=git
+    # A release tarball ships binaries and no sources.
+    [[ ! -d $SRC_DIR/crates && -x $SRC_DIR/omen-daemon ]] && PREBUILT=1
+    # Keep release files somewhere permanent for later updates/reinstalls.
+    if [[ $mode == release && $SRC_DIR != /opt/omen-fan ]]; then
+        rm -rf /opt/omen-fan
+        cp -a "$SRC_DIR" /opt/omen-fan
+        SRC_DIR=/opt/omen-fan
+    fi
+
+    log "${C_B}omen-fan $(workspace_version "$SRC_DIR")${C_R} → $(pkg_manager), kernel $(uname -r)"
+    check_conflicts
+    build_binaries
+    systemctl stop omen-daemon.service 2>/dev/null || true
+    install_driver
+    install_ryzenadj
+    install_files "$bindir"
+    setup_group
+    write_conf "$bindir" "$mode"
+
+    systemctl daemon-reload
+    systemctl enable --now omen-daemon.service
+    ok "omen-daemon running"
+
+    if ! systemctl is-enabled --quiet omen-fan-update.timer 2>/dev/null; then
+        if [[ $YES == 0 ]] && ask "Check for updates automatically every week?" n; then
+            systemctl enable --now omen-fan-update.timer
+            ok "Weekly auto-update enabled (omen-fan-setup auto-update off to stop)"
+        fi
+    fi
+
+    echo
+    ok "${C_B}Done.${C_R} Open 'OMEN Control' from your app menu, or run: omen-cli status"
+    [[ $mode == git ]] && log "Update later with: sudo omen-fan-setup update"
+}
+
+# ----------------------------------------------------------------- update ---
+latest_release_tag() {
+    curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" |
+        grep -m1 '"tag_name"' | cut -d'"' -f4
+}
+
+cmd_update() {
+    need_root
+    load_conf
+    local cur="${VERSION:-0}"
+    if [[ $MODE == git && -d $SRC_DIR/.git ]]; then
+        log "Checking $SRC_DIR for updates"
+        local owner; owner="$(stat -c %U "$SRC_DIR")"
+        local g=(sudo -u "$owner" -H git -C "$SRC_DIR")
+        [[ $owner == root ]] && g=(git -C "$SRC_DIR")
+        "${g[@]}" fetch --quiet --tags
+        local local_rev remote_rev
+        local_rev="$("${g[@]}" rev-parse HEAD)"
+        remote_rev="$("${g[@]}" rev-parse '@{u}' 2>/dev/null || echo "$local_rev")"
+        if [[ $local_rev == "$remote_rev" && $FORCE == 0 ]]; then
+            ok "Already up to date ($cur)"
+            return
+        fi
+        "${g[@]}" pull --ff-only --quiet || die "local changes in $SRC_DIR; commit or stash them, then rerun"
+        log "Updated to $("${g[@]}" log -1 --format='%h %s')"
+        local again=(install --yes)
+        [[ $QUIET == 1 ]] && again+=(--quiet)
+        # Run the freshly pulled setup.sh, not this (old) copy.
+        SUDO_USER="$owner" exec "$SRC_DIR/setup.sh" "${again[@]}"
+    fi
+
+    have curl || pkg_install curl
+    local tag; tag="$(latest_release_tag)" || die "could not reach GitHub"
+    local latest="${tag#v}"
+    if [[ $FORCE == 0 ]] && printf '%s\n%s\n' "$latest" "$cur" | sort -V -C; then
+        ok "Already up to date ($cur)"
+        return
+    fi
+    log "Updating $cur → $latest"
+    local tmp; tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    curl -fsSL -o "$tmp/$TARBALL" "https://github.com/$REPO/releases/download/$tag/$TARBALL"
+    tar -xzf "$tmp/$TARBALL" -C "$tmp"
+    local again=(install --prebuilt --yes)
+    [[ $QUIET == 1 ]] && again+=(--quiet)
+    "$tmp/omen-fan/setup.sh" "${again[@]}"
+}
+
+# -------------------------------------------------------------- uninstall ---
+cmd_uninstall() {
+    need_root
+    local bindir=/usr/bin
+    # shellcheck disable=SC1090
+    [[ -f $CONF ]] && { source "$CONF"; bindir="${BINDIR:-$bindir}"; }
+    ask "Remove omen-fan (daemon, UI, CLI and kernel modules)?" y || exit 0
+
+    # Hand charging back to the firmware before the limiter disappears.
+    [[ -w /sys/devices/platform/hp-wmi/battery_charge_mode ]] &&
+        echo auto > /sys/devices/platform/hp-wmi/battery_charge_mode 2>/dev/null || true
+
+    systemctl disable --now omen-fan-update.timer omen-daemon.service 2>/dev/null || true
+    rm -f /etc/systemd/system/{omen-daemon.service,omen-fan-update.service,omen-fan-update.timer}
+    rm -f "$bindir"/{omen-cli,omen-daemon,omen-ui,omen-fan-setup}
+    rm -f /usr/share/applications/omen-fan.desktop /usr/share/icons/hicolor/scalable/apps/omen-fan.svg
+    rm -f /etc/modules-load.d/omen-fan.conf /run/omen-fand.sock "$STATE_DIR/ryzen.armed"
+    if have dkms; then
+        local v
+        for v in $(dkms status 2>/dev/null | awk -F'[/,: ]+' -v n="$DKMS_NAME" '$1==n{print $2}' | sort -u); do
+            dkms remove "$DKMS_NAME/$v" --all >/dev/null 2>&1 || true
+            rm -rf "/usr/src/$DKMS_NAME-$v"
+        done
+    fi
+    rm -rf /lib/modules/*/updates/omen-fan
+    depmod -a || true
+    systemctl daemon-reload
+    if [[ $PURGE == 1 ]]; then
+        rm -rf "$STATE_DIR" "$CONF_DIR"
+        groupdel omen 2>/dev/null || true
+    else
+        rm -f "$CONF"
+    fi
+    ok "omen-fan removed. Reboot to go back to the stock hp-wmi driver and CPU settings."
+}
+
+# ----------------------------------------------------------------- status ---
+cmd_status() {
+    local v; v="$(installed_version)"
+    printf '%-18s %s\n' "omen-fan" "${v:-not installed}"
+    [[ -f $CONF ]] && printf '%-18s %s\n' "source" "$(grep -m1 '^SRC_DIR=' "$CONF" | cut -d= -f2) ($(grep -m1 '^MODE=' "$CONF" | cut -d= -f2))"
+    printf '%-18s %s\n' "daemon" "$(systemctl is-active omen-daemon.service 2>/dev/null || true)"
+    local au; au="$(systemctl is-enabled omen-fan-update.timer 2>/dev/null)" || true
+    [[ $au == enabled ]] || au=disabled
+    printf '%-18s %s\n' "auto-update" "$au"
+    printf '%-18s %s\n' "hp-wmi loaded" "$(cat /sys/module/hp_wmi/version 2>/dev/null || echo 'stock/in-tree')"
+    have dkms && printf '%-18s %s\n' "dkms" "$(dkms status 2>/dev/null | grep "^$DKMS_NAME" | tr '\n' ' ')"
+    printf '%-18s %s\n' "ryzenadj" "$(command -v ryzenadj || echo 'not installed')"
+}
+
+cmd_auto_update() {
+    need_root
+    case "${ARGS[0]:-}" in
+        on) systemctl daemon-reload; systemctl enable --now omen-fan-update.timer; ok "Weekly auto-update on" ;;
+        off) systemctl disable --now omen-fan-update.timer; ok "Auto-update off" ;;
+        *) die "usage: omen-fan-setup auto-update on|off" ;;
+    esac
+}
+
+usage() {
+    sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+# ------------------------------------------------------------------- main ---
+for a in "$@"; do
+    case "$a" in
+        -y|--yes) YES=1 ;;
+        -q|--quiet) QUIET=1 ;;
+        --no-driver) NO_DRIVER=1 ;;
+        --no-ryzenadj) NO_RYZENADJ=1 ;;
+        --prebuilt) PREBUILT=1 ;;
+        --force) FORCE=1 ;;
+        --purge) PURGE=1 ;;
+        -h|--help) usage; exit 0 ;;
+        -*) die "unknown option $a" ;;
+        *) if [[ -z $CMD ]]; then CMD="$a"; else ARGS+=("$a"); fi ;;
+    esac
+done
+CMD="${CMD:-install}"
+# Keep flags when re-running under sudo.
+[[ $YES == 1 ]] && ARGS+=(--yes)
+[[ $QUIET == 1 ]] && ARGS+=(--quiet)
+[[ $NO_DRIVER == 1 ]] && ARGS+=(--no-driver)
+[[ $NO_RYZENADJ == 1 ]] && ARGS+=(--no-ryzenadj)
+[[ $PREBUILT == 1 ]] && ARGS+=(--prebuilt)
+[[ $FORCE == 1 ]] && ARGS+=(--force)
+[[ $PURGE == 1 ]] && ARGS+=(--purge)
+
+case "$CMD" in
+    install) cmd_install ;;
+    update) cmd_update ;;
+    uninstall|remove) cmd_uninstall ;;
+    status) cmd_status ;;
+    auto-update) cmd_auto_update ;;
+    help) usage ;;
+    *) die "unknown command '$CMD' (install, update, uninstall, status, auto-update)" ;;
+esac

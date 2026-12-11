@@ -11,3 +11,12 @@ omen-fan-1/
 /systemd/
 /systemd
 /omen-fan/systemd/
+# kernel module build output
+driver/*.ko
+driver/*.o
+driver/*.mod
+driver/*.mod.c
+driver/.*.cmd
+driver/Module.symvers
+driver/modules.order
+driver/.tmp_versions/

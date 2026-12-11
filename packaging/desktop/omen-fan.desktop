@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=OMEN Control
+GenericName=Fan and lighting control
+Comment=Fans, power profiles, keyboard lighting and CPU tuning for HP OMEN laptops
+Exec=@BINDIR@/omen-ui
+Icon=omen-fan
+Terminal=false
+Type=Application
+Categories=Utility;System;Settings;
+Keywords=omen;hp;fan;rgb;undervolt;
+StartupWMClass=omen-ui
