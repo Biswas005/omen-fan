@@ -572,10 +572,35 @@ install_files() {
     rm -f /usr/share/applications/omen-ui.desktop
     install -Dm644 "$SRC_DIR/crates/omen-ui/assets/omen.svg" /usr/share/icons/hicolor/scalable/apps/omen-control.svg 2>/dev/null ||
         install -Dm644 "$SRC_DIR/omen.svg" /usr/share/icons/hicolor/scalable/apps/omen-control.svg 2>/dev/null || true
-    have gtk-update-icon-cache && gtk-update-icon-cache -q /usr/share/icons/hicolor 2>/dev/null || true
+    refresh_desktop_caches
 
     install -Dm644 "$SRC_DIR/packaging/modules-load.conf" /etc/modules-load.d/omen-control.conf
     ok "Files installed"
+}
+
+# Menus, panels and the task manager cache .desktop files and icons: refresh
+# them so a new icon shows without logging out, and move panel/taskbar pins
+# from the names before 3.1 to omen-control.desktop.
+refresh_desktop_caches() {
+    have gtk-update-icon-cache && gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor 2>/dev/null || true
+    have update-desktop-database && update-desktop-database -q /usr/share/applications 2>/dev/null || true
+    local home u uid f k
+    for home in /home/*; do
+        [[ -d $home/.config ]] || continue
+        u="$(stat -c %U "$home")"
+        uid="$(id -u "$u" 2>/dev/null)" || continue
+        f="$home/.config/plasma-org.kde.plasma.desktop-appletsrc"
+        if [[ -f $f ]]; then
+            sed -i -e 's/applications:omen-fan\.desktop/applications:omen-control.desktop/g' \
+                -e 's/applications:omen-ui\.desktop/applications:omen-control.desktop/g' "$f"
+        fi
+        rm -f "$home/.cache/icon-cache.kcache"
+        for k in kbuildsycoca6 kbuildsycoca5; do
+            have "$k" || continue
+            sudo -u "$u" env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" "$k" --noincremental >/dev/null 2>&1 || true
+            break
+        done
+    done
 }
 
 install_driver() {
@@ -719,6 +744,7 @@ cmd_install() {
     echo
     ok "${C_B}Done.${C_R} Open 'OMEN Control' from your app menu, or run: omen-cli status"
     log "Tray icon: turn it on in OMEN Control → About (or run omen-tray)"
+    log "New icon not showing in the panel yet? Reopen OMEN Control, and run 'systemctl --user restart plasma-plasmashell' (KDE) or log out and back in."
     [[ $mode == git ]] && log "Update later with: sudo omen-control-setup update"
 }
 

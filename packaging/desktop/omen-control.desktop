@@ -8,4 +8,4 @@ Terminal=false
 Type=Application
 Categories=Utility;System;Settings;
 Keywords=omen;hp;fan;rgb;undervolt;
-StartupWMClass=omen-ui
+StartupWMClass=omen-control

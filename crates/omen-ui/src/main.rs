@@ -519,7 +519,7 @@ fn main() -> Result<()> {
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OMEN Control")
-            .with_app_id("omen-ui")
+            .with_app_id("omen-control") // = omen-control.desktop, so Wayland desktops find the icon
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([760.0, 540.0])
             .with_icon(load_icon()),
