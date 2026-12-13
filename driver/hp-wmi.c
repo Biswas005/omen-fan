@@ -69,7 +69,7 @@
 MODULE_AUTHOR("Matthew Garrett <mjg59@srcf.ucam.org>");
 MODULE_DESCRIPTION("HP laptop WMI driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("3.1.0");
+MODULE_VERSION("3.1.1");
 
 MODULE_ALIAS("wmi:95F24279-4D7B-4334-9387-ACCDC67EF61C");
 MODULE_ALIAS("wmi:5FB7F034-2C63-45E9-BE91-3D44E2C707E4");
@@ -122,8 +122,6 @@ enum hp_thermal_profile_omen_v1 {
 	 * Mainline/omen-space use 0x50 here.
 	 */
 	HP_OMEN_V1_THERMAL_PROFILE_COOL        = 0x100,
-	/* Mainline's Eco/"cool" code for V1 boards (reads back as 0x50). */
-	HP_OMEN_V1_THERMAL_PROFILE_COOL_MAINLINE = 0x50,
 };
 
 enum hp_thermal_profile_omen_flags {
@@ -769,17 +767,6 @@ static bool disable_pl_default_actualization;
 module_param(disable_pl_default_actualization, bool, 0644);
 MODULE_PARM_DESC(disable_pl_default_actualization,
 		 "Skip WMI 0x29 default PL1/PL2 actualization (default: false; auto-latched on 0W RAPL collapse)");
-
-/*
- * Code sent for Eco ("cool" / "low-power") on Omen V1 boards. Writable at
- * runtime so both candidates can be compared without rebuilding:
- *   echo 0x50 > /sys/module/hp_wmi/parameters/omen_eco_code
- * then select the Eco profile again. Only the low byte reaches the firmware.
- */
-static unsigned int omen_eco_code = HP_OMEN_V1_THERMAL_PROFILE_COOL;
-module_param(omen_eco_code, uint, 0644);
-MODULE_PARM_DESC(omen_eco_code,
-		 "Omen V1 Eco/cool thermal profile code: 0x100 (sent as 0x00, default) or 0x50 (mainline)");
 
 /* Last thermal profile byte sent with WMI 0x1A, for thermal_profile_raw. */
 static int omen_tp_last_sent = -1;
@@ -2027,8 +2014,8 @@ static DEVICE_ATTR_RO(chassis_temp);
 
 /*
  * thermal_profile_raw — what the last WMI 0x1A write sent and what the EC's
- * thermal profile register holds now, e.g. "policy=v1 sent=0x50 ec=0x50". For checking
- * which Eco code the firmware actually takes.
+ * thermal profile register holds now, e.g. "policy=v1 sent=0x00 ec=0x00" after
+ * Eco (0x100 goes out as its low byte).
  */
 static ssize_t thermal_profile_raw_show(struct device *dev,
 					struct device_attribute *attr, char *buf)
@@ -2583,7 +2570,6 @@ static int platform_profile_omen_get_ec(enum platform_profile_option *profile)
 		break;
 	case HP_OMEN_V0_THERMAL_PROFILE_COOL:
 	case HP_OMEN_V1_THERMAL_PROFILE_COOL:
-	case HP_OMEN_V1_THERMAL_PROFILE_COOL_MAINLINE:
 		*profile = PLATFORM_PROFILE_COOL;
 		break;
 	default:
@@ -2665,7 +2651,7 @@ static int platform_profile_omen_set_ec(enum platform_profile_option profile)
 	case PLATFORM_PROFILE_COOL:
 	case PLATFORM_PROFILE_LOW_POWER:	/* same Eco mode, ppd's name for it */
 		tp = (tp_version == 0) ? HP_OMEN_V0_THERMAL_PROFILE_COOL
-				       : (int)omen_eco_code;
+				       : HP_OMEN_V1_THERMAL_PROFILE_COOL;
 		break;
 	default:
 		return -EOPNOTSUPP;
