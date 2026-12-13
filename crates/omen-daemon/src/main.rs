@@ -19,6 +19,7 @@ use std::{
 use tracing::{error, info, warn};
 
 mod autotune;
+mod boost;
 mod charge;
 mod gpu;
 mod hardware_ext;
@@ -213,6 +214,7 @@ struct Daemon {
     gpu: gpu::GpuSwitch,
     gpu_info: GpuInfo,
     autotune: autotune::Autotune,
+    boost: boost::BoostGuard,
 }
 
 impl Daemon {
@@ -264,6 +266,7 @@ impl Daemon {
             ryzen,
             resume: ryzen::ResumeDetector::new(),
             last_slow_tick: Instant::now() - SLOW_TICK,
+            boost: boost::BoostGuard::new(),
             charge_mode: None,
             win_lock: None,
             rgb,
@@ -373,7 +376,14 @@ impl Daemon {
 
         self.push_history(raw);
 
-        if self.last_slow_tick.elapsed() >= SLOW_TICK {
+        // Power Saver turns CPU boost off; make sure leaving it turns it back on.
+        let platform = self.hw.read_platform_mode();
+        let slow = self.last_slow_tick.elapsed() >= SLOW_TICK;
+        if self.boost.profile_changed(platform.as_deref()) || slow {
+            self.boost.check(platform.as_deref());
+        }
+
+        if slow {
             self.last_slow_tick = Instant::now();
             if let Some(limit) = self.state.system_settings.charge_limit_pct {
                 self.charger.enforce(limit);

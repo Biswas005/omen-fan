@@ -26,6 +26,7 @@ omen-fan install with its settings.
 | **Fans** | Custom curves per profile with hysteresis and ramp limits, manual duty, max fan, BIOS auto. |
 | **Power profiles** | Performance / Balanced / Eco through `platform_profile`, with NVIDIA cTGP and Dynamic Boost set per profile by the driver. Auto-switch on battery and back. |
 | **Eco mode that is really Eco** | On the OMEN 16-n0xxx, Eco sends HP's `0x100` mode (see [docs](docs/hp-wmi-differences.md#about-0x100)) instead of Balanced with a different name. It's offered as both `cool` and `low-power`, so KDE/GNOME **Power Save** uses it too. |
+| **Full boost after Power Save** | power-profiles-daemon turns CPU boost off in Power Save; if it stays off (or the clock stays capped at base) after you switch back, omen-daemon turns it on again within a second. Your own "CPU boost off" setting is left alone. |
 | **Keyboard RGB** | 4-zone colours with a live keyboard preview and colour picker, effects (breathing, colour wave, rainbow wave, spectrum) with speed control, lightbar on models that have one. |
 | **Windows-key lock** | For games. |
 | **Battery charge limit** | Stop charging at 50–100 %. Uses the kernel threshold where it exists, otherwise HP's charge-inhibit mode. |
