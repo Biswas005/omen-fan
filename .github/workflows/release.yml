@@ -2,7 +2,7 @@ name: Release
 
 # Every push to main publishes a build:
 #   - a new version in Cargo.toml ([workspace.package] version) becomes a
-#     release "vX.Y.Z" (what `omen-fan-setup update` installs);
+#     release "vX.Y.Z" (what `omen-control-setup update` installs);
 #   - otherwise the rolling "nightly" pre-release is refreshed.
 # Pushing a tag vX.Y.Z or running the workflow by hand also releases.
 on:
@@ -51,11 +51,17 @@ jobs:
       - name: Package
         # Layout expected by `setup.sh install --prebuilt` (used by auto-update).
         run: |
-          d=release/omen-fan
+          d=release/omen-control
           mkdir -p "$d/crates/omen-ui/assets"
           cp target/release/{omen-cli,omen-daemon,omen-ui,omen-tray} "$d/"
           cp -r setup.sh install.sh Cargo.toml LICENSE README.md driver packaging tools "$d/"
           cp crates/omen-ui/assets/omen.svg "$d/crates/omen-ui/assets/"
+          tar -czf omen-control-x86_64-unknown-linux-gnu.tar.gz -C release omen-control
+          sha256sum omen-control-x86_64-unknown-linux-gnu.tar.gz > omen-control-x86_64-unknown-linux-gnu.tar.gz.sha256
+          # Same files under the pre-3.1 name and folder, for omen-fan 3.0's
+          # `omen-fan-setup update`, which downloads omen-fan-*.tar.gz and
+          # runs omen-fan/setup.sh from it. The new setup.sh then migrates.
+          cp -a release/omen-control release/omen-fan
           tar -czf omen-fan-x86_64-unknown-linux-gnu.tar.gz -C release omen-fan
           sha256sum omen-fan-x86_64-unknown-linux-gnu.tar.gz > omen-fan-x86_64-unknown-linux-gnu.tar.gz.sha256
 
@@ -65,10 +71,12 @@ jobs:
         with:
           tag_name: v${{ steps.plan.outputs.version }}
           target_commitish: ${{ github.sha }}
-          name: omen-fan ${{ steps.plan.outputs.version }}
+          name: OMEN Control ${{ steps.plan.outputs.version }}
           generate_release_notes: true
           make_latest: true
           files: |
+            omen-control-x86_64-unknown-linux-gnu.tar.gz
+            omen-control-x86_64-unknown-linux-gnu.tar.gz.sha256
             omen-fan-x86_64-unknown-linux-gnu.tar.gz
             omen-fan-x86_64-unknown-linux-gnu.tar.gz.sha256
 
@@ -81,8 +89,10 @@ jobs:
           # Recreate it so the tag, notes and files all match this commit.
           gh release delete nightly --yes --cleanup-tag || true
           gh release create nightly \
+            omen-control-x86_64-unknown-linux-gnu.tar.gz \
+            omen-control-x86_64-unknown-linux-gnu.tar.gz.sha256 \
             omen-fan-x86_64-unknown-linux-gnu.tar.gz \
             omen-fan-x86_64-unknown-linux-gnu.tar.gz.sha256 \
             --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "omen-fan nightly ($VERSION+${GITHUB_SHA::7})" \
-            --notes "Automatic build of main at $GITHUB_SHA. Not a release: omen-fan-setup update keeps you on the latest vX.Y.Z. To try it, extract the tarball and run sudo ./setup.sh inside."
+            --title "OMEN Control nightly ($VERSION+${GITHUB_SHA::7})" \
+            --notes "Automatic build of main at $GITHUB_SHA. Not a release: omen-control-setup update keeps you on the latest vX.Y.Z. To try it, extract omen-control-x86_64-unknown-linux-gnu.tar.gz and run sudo ./setup.sh inside. (omen-fan-*.tar.gz is the same build under the old name, for omen-fan 3.0 updaters.)"

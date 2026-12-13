@@ -1,6 +1,6 @@
 //! BIOS GPU MUX switching, using the same hp-wmi interface as OMEN Space:
 //! `gpu_mux_mode` (0 hybrid, 1 discrete, 2 advanced, 3 integrated) with
-//! `gpu_mux_supported_modes`, and omen-fan's string `graphics_mode`
+//! `gpu_mux_supported_modes`, and OMEN Control's string `graphics_mode`
 //! (hybrid/discrete/optimus) as a fallback. A switch takes effect at the next
 //! boot, so the mode the machine booted in is kept in /run (cleared on
 //! reboot) to tell whether a reboot is still pending, even across daemon
@@ -222,7 +222,7 @@ impl GpuSwitch {
                 supported.iter().map(|m| m.label()).collect::<Vec<_>>().join(", ")
             );
         }
-        // Numeric interface first (OMEN Space's), then omen-fan's string one.
+        // Numeric interface first (OMEN Space's), then OMEN Control's string one.
         let attempts: [(&str, String); 2] = [
             (MUX, mode.sysfs_value().to_string()),
             (

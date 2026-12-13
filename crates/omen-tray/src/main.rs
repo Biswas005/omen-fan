@@ -1,4 +1,4 @@
-//! omen-tray: system tray icon for omen-fan (StatusNotifierItem, works on
+//! omen-tray: system tray icon for OMEN Control (StatusNotifierItem, works on
 //! KDE Plasma, and on GNOME with the AppIndicator extension).
 //!
 //! Left click opens OMEN Control; the menu switches profiles, toggles max
@@ -72,7 +72,7 @@ struct OmenTray {
 
 impl Tray for OmenTray {
     fn id(&self) -> String {
-        "omen-fan".into()
+        "omen-control".into()
     }
 
     fn title(&self) -> String {
@@ -237,7 +237,7 @@ impl Tray for OmenTray {
 }
 
 fn open_item() -> MenuItem<OmenTray> {
-    StandardItem { label: "Open OMEN Control".into(), icon_name: "omen-fan".into(), activate: Box::new(|_| open_ui()), ..Default::default() }.into()
+    StandardItem { label: "Open OMEN Control".into(), icon_name: "omen-control".into(), activate: Box::new(|_| open_ui()), ..Default::default() }.into()
 }
 
 fn quit_item() -> MenuItem<OmenTray> {

@@ -1,23 +1,24 @@
 #!/usr/bin/env bash
-# omen-fan all-in-one installer and updater.
+# OMEN Control all-in-one installer and updater.
 #
-#   sudo ./setup.sh                 install (or reinstall) from this folder
-#   sudo omen-fan-setup update      update to the latest version
-#   sudo omen-fan-setup uninstall   remove everything (add --purge for settings)
-#   omen-fan-setup status           show what is installed
-#   omen-fan-setup check            list requirements: found (used) or missing
-#   sudo omen-fan-setup auto-update on|off
+#   sudo ./setup.sh                       install (or reinstall) from this folder
+#   sudo omen-control-setup update        update to the latest version
+#   sudo omen-control-setup uninstall     remove everything (add --purge for settings)
+#   omen-control-setup status             show what is installed
+#   omen-control-setup check              list requirements: found (used) or missing
+#   sudo omen-control-setup auto-update on|off
 #
 # Flags: --yes (no questions), --quiet, --no-driver, --no-ryzenadj,
 #        --prebuilt (use binaries next to this script), --force, --purge
 set -Eeuo pipefail
 
-REPO="Biswas005/omen-fan"
-DKMS_NAME="omen-fan-hp-wmi"
-CONF_DIR="/etc/omen-fan"
+REPO="Biswas005/omen-control"
+DKMS_NAME="omen-control-hp-wmi"
+CONF_DIR="/etc/omen-control"
 CONF="$CONF_DIR/install.conf"
-STATE_DIR="/var/lib/omen-fand"
-TARBALL="omen-fan-x86_64-unknown-linux-gnu.tar.gz"
+STATE_DIR="/var/lib/omen-fand"   # kept from omen-fan: settings carry over
+OLD_CONF_DIR="/etc/omen-fan"      # omen-fan (the name before 3.1)
+TARBALL="omen-control-x86_64-unknown-linux-gnu.tar.gz"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
 YES=0 QUIET=0 NO_DRIVER=0 NO_RYZENADJ=0 PREBUILT=0 FORCE=0 PURGE=0
@@ -87,11 +88,15 @@ workspace_version() {
 }
 
 installed_version() {
-    [[ -f $CONF ]] && grep -m1 '^VERSION=' "$CONF" | cut -d= -f2 || true
+    local c=$CONF
+    [[ -f $c ]] || c="$OLD_CONF_DIR/install.conf"
+    [[ -f $c ]] && grep -m1 '^VERSION=' "$c" | cut -d= -f2 || true
 }
 
 load_conf() {
-    [[ -f $CONF ]] || die "omen-fan is not installed (no $CONF). Run setup.sh from a checkout first."
+    # An install from before the rename still has its config under omen-fan.
+    [[ -f $CONF || ! -f $OLD_CONF_DIR/install.conf ]] || CONF="$OLD_CONF_DIR/install.conf"
+    [[ -f $CONF ]] || die "OMEN Control is not installed (no $CONF). Run setup.sh from a checkout first."
     # shellcheck disable=SC1090
     source "$CONF"
 }
@@ -166,6 +171,29 @@ aur_install() {
 
 clang_kernel() { grep -qi clang /proc/version; }
 
+# -------------------------------------------------------------- migration ---
+# omen-fan was renamed OMEN Control (omen-control) in 3.1. Take over an
+# omen-fan install: drop its old names; settings stay in $STATE_DIR.
+AUTO_UPDATE_WAS_ON=0
+remove_old_names() {
+    local v
+    systemctl is-enabled --quiet omen-fan-update.timer 2>/dev/null && AUTO_UPDATE_WAS_ON=1
+    systemctl disable --now omen-fan-update.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/omen-fan-update.service /etc/systemd/system/omen-fan-update.timer
+    rm -f /usr/share/applications/omen-fan.desktop /usr/share/icons/hicolor/scalable/apps/omen-fan.svg
+    rm -f /etc/modules-load.d/omen-fan.conf
+    if [[ -f /etc/modules-load.d/omen-fan-ryzen_smu.conf ]]; then
+        mv /etc/modules-load.d/omen-fan-ryzen_smu.conf /etc/modules-load.d/omen-control-ryzen_smu.conf
+    fi
+    if have dkms; then
+        for v in $(dkms status 2>/dev/null | awk -F'[/,: ]+' '$1=="omen-fan-hp-wmi"{print $2}' | sort -u); do
+            dkms remove "omen-fan-hp-wmi/$v" --all >/dev/null 2>&1 || true
+        done
+    fi
+    rm -rf /usr/src/omen-fan-hp-wmi-* /lib/modules/*/updates/omen-fan /opt/omen-fan "$OLD_CONF_DIR"
+    sed -i 's/^Icon=omen-fan$/Icon=omen-control/' /home/*/.config/autostart/omen-tray.desktop 2>/dev/null || true
+}
+
 # -------------------------------------------------------------- conflicts ---
 check_conflicts() {
     if systemctl is-enabled --quiet omen-space-daemon.service 2>/dev/null ||
@@ -178,7 +206,7 @@ check_conflicts() {
     fi
     if have dkms && dkms status 2>/dev/null | grep -q '^hp-omen-extra'; then
         warn "OMEN Space's DKMS driver (hp-omen-extra) is installed; it ships its own hp-wmi.ko."
-        if ask "Remove it so omen-fan's drivers are used?" y; then
+        if ask "Remove it so OMEN Control's drivers are used?" y; then
             local v
             for v in $(dkms status 2>/dev/null | awk -F'[/,: ]+' '/^hp-omen-extra/{print $2}' | sort -u); do
                 dkms remove "hp-omen-extra/$v" --all || true
@@ -186,7 +214,7 @@ check_conflicts() {
             ok "Removed OMEN Space's DKMS driver"
         fi
     fi
-    # Modules from the old omen-fan install.sh (no DKMS).
+    # Modules from the old omen-fan 1.x install.sh (no DKMS).
     local old
     for old in /lib/modules/*/updates/hp-wmi.ko; do
         [[ -e $old ]] || continue
@@ -387,7 +415,7 @@ smu_probe() {
 
 ryzen_smu_autoload() {
     grep -qsx 'ryzen_smu' /etc/modules-load.d/*.conf /usr/lib/modules-load.d/*.conf && return 0
-    echo ryzen_smu > /etc/modules-load.d/omen-fan-ryzen_smu.conf
+    echo ryzen_smu > /etc/modules-load.d/omen-control-ryzen_smu.conf
 }
 
 install_ryzen_smu() {
@@ -475,7 +503,7 @@ ryzenadj_dropin() {
 check_requirements() {
     log "Checking requirements (anything already installed is used as it is)"
     if have systemctl; then req_row ok "systemd" "$(systemctl --version | head -1)"
-    else REQ_MISSING+=("systemd"); req_row miss "systemd" "omen-fan needs systemd"; fi
+    else REQ_MISSING+=("systemd"); req_row miss "systemd" "OMEN Control needs systemd"; fi
     req_row ok "package manager" "$(pkg_manager)"
     need_tool "taskset" taskset util-linux util-linux util-linux util-linux || true
     need_tool "curl" curl curl curl curl curl || true
@@ -508,7 +536,7 @@ check_requirements() {
 # ------------------------------------------------------------------ build ---
 build_binaries() {
     if [[ $PREBUILT == 1 ]]; then return; fi
-    log "Building omen-fan $(workspace_version "$SRC_DIR") (release)"
+    log "Building OMEN Control $(workspace_version "$SRC_DIR") (release)"
     as_user "cd '$SRC_DIR' && cargo build --release --workspace"
     ok "Build finished"
 }
@@ -528,24 +556,25 @@ install_files() {
     for b in omen-cli omen-daemon omen-ui omen-tray; do
         install -Dm755 "$(find_binary "$b")" "$bindir/$b"
     done
-    install -Dm755 "$SRC_DIR/setup.sh" "$bindir/omen-fan-setup"
+    install -Dm755 "$SRC_DIR/setup.sh" "$bindir/omen-control-setup"
+    ln -sfn omen-control-setup "$bindir/omen-fan-setup"   # the name before 3.1
 
     local unitdir=/etc/systemd/system
-    for u in omen-daemon.service omen-fan-update.service omen-fan-update.timer; do
+    for u in omen-daemon.service omen-control-update.service omen-control-update.timer; do
         sed "s|@BINDIR@|$bindir|g" "$SRC_DIR/packaging/systemd/$u" > "$unitdir/$u"
         chmod 644 "$unitdir/$u"
     done
-    # Units from older omen-fan versions.
+    # Units from older versions.
     rm -f /usr/lib/systemd/system/omen-daemon.service
 
-    sed "s|@BINDIR@|$bindir|g" "$SRC_DIR/packaging/desktop/omen-fan.desktop" > /usr/share/applications/omen-fan.desktop
-    chmod 644 /usr/share/applications/omen-fan.desktop
+    sed "s|@BINDIR@|$bindir|g" "$SRC_DIR/packaging/desktop/omen-control.desktop" > /usr/share/applications/omen-control.desktop
+    chmod 644 /usr/share/applications/omen-control.desktop
     rm -f /usr/share/applications/omen-ui.desktop
-    install -Dm644 "$SRC_DIR/crates/omen-ui/assets/omen.svg" /usr/share/icons/hicolor/scalable/apps/omen-fan.svg 2>/dev/null ||
-        install -Dm644 "$SRC_DIR/omen.svg" /usr/share/icons/hicolor/scalable/apps/omen-fan.svg 2>/dev/null || true
+    install -Dm644 "$SRC_DIR/crates/omen-ui/assets/omen.svg" /usr/share/icons/hicolor/scalable/apps/omen-control.svg 2>/dev/null ||
+        install -Dm644 "$SRC_DIR/omen.svg" /usr/share/icons/hicolor/scalable/apps/omen-control.svg 2>/dev/null || true
     have gtk-update-icon-cache && gtk-update-icon-cache -q /usr/share/icons/hicolor 2>/dev/null || true
 
-    install -Dm644 "$SRC_DIR/packaging/modules-load.conf" /etc/modules-load.d/omen-fan.conf
+    install -Dm644 "$SRC_DIR/packaging/modules-load.conf" /etc/modules-load.d/omen-control.conf
     ok "Files installed"
 }
 
@@ -586,11 +615,11 @@ install_driver() {
         local llvm=()
         clang_kernel && llvm=(LLVM=1)
         make "${llvm[@]}" -C "/lib/modules/$kver/build" M="$tmp" modules >/dev/null
-        install -Dm644 "$tmp/hp-wmi.ko" "/lib/modules/$kver/updates/omen-fan/hp-wmi.ko"
-        install -Dm644 "$tmp/hp-omen-extra.ko" "/lib/modules/$kver/updates/omen-fan/hp-omen-extra.ko"
+        install -Dm644 "$tmp/hp-wmi.ko" "/lib/modules/$kver/updates/omen-control/hp-wmi.ko"
+        install -Dm644 "$tmp/hp-omen-extra.ko" "/lib/modules/$kver/updates/omen-control/hp-omen-extra.ko"
         rm -rf "$tmp"
         depmod -a "$kver"
-        warn "Rerun 'sudo omen-fan-setup install' after each kernel update."
+        warn "Rerun 'sudo omen-control-setup install' after each kernel update."
     fi
 
     secure_boot_hint
@@ -633,7 +662,7 @@ write_conf() {
     local bindir="$1" mode="$2"
     install -d "$CONF_DIR"
     cat > "$CONF" <<EOF
-# Written by omen-fan setup.sh. Used by 'omen-fan-setup update'.
+# Written by OMEN Control setup.sh. Used by 'omen-control-setup update'.
 VERSION=$(workspace_version "$SRC_DIR")
 SRC_DIR=$SRC_DIR
 MODE=$mode
@@ -644,7 +673,7 @@ EOF
 cmd_install() {
     need_root
     SRC_DIR="$SCRIPT_DIR"
-    [[ -f $SRC_DIR/Cargo.toml ]] || die "run setup.sh from the omen-fan folder"
+    [[ -f $SRC_DIR/Cargo.toml ]] || die "run setup.sh from the omen-control folder"
     local bindir=/usr/bin
     is_ostree && bindir=/usr/local/bin
     local mode=release
@@ -652,13 +681,17 @@ cmd_install() {
     # A release tarball ships binaries and no sources.
     [[ ! -d $SRC_DIR/crates && -x $SRC_DIR/omen-daemon ]] && PREBUILT=1
     # Keep release files somewhere permanent for later updates/reinstalls.
-    if [[ $mode == release && $SRC_DIR != /opt/omen-fan ]]; then
-        rm -rf /opt/omen-fan
-        cp -a "$SRC_DIR" /opt/omen-fan
-        SRC_DIR=/opt/omen-fan
+    if [[ $mode == release && $SRC_DIR != /opt/omen-control ]]; then
+        rm -rf /opt/omen-control
+        cp -a "$SRC_DIR" /opt/omen-control
+        SRC_DIR=/opt/omen-control
     fi
 
-    log "${C_B}omen-fan $(workspace_version "$SRC_DIR")${C_R} → $(pkg_manager), kernel $(uname -r)"
+    log "${C_B}OMEN Control $(workspace_version "$SRC_DIR")${C_R} → $(pkg_manager), kernel $(uname -r)"
+    if [[ -f $OLD_CONF_DIR/install.conf ]] || { have dkms && dkms status 2>/dev/null | grep -q '^omen-fan-hp-wmi'; }; then
+        log "Taking over the omen-fan install (renamed OMEN Control; your settings stay)"
+    fi
+    remove_old_names
     check_conflicts
     check_requirements
     build_binaries
@@ -673,17 +706,20 @@ cmd_install() {
     systemctl enable --now omen-daemon.service
     ok "omen-daemon running"
 
-    if ! systemctl is-enabled --quiet omen-fan-update.timer 2>/dev/null; then
+    if [[ $AUTO_UPDATE_WAS_ON == 1 ]]; then
+        systemctl enable --now omen-control-update.timer
+        ok "Weekly auto-update kept on"
+    elif ! systemctl is-enabled --quiet omen-control-update.timer 2>/dev/null; then
         if [[ $YES == 0 ]] && ask "Check for updates automatically every week?" n; then
-            systemctl enable --now omen-fan-update.timer
-            ok "Weekly auto-update enabled (omen-fan-setup auto-update off to stop)"
+            systemctl enable --now omen-control-update.timer
+            ok "Weekly auto-update enabled (omen-control-setup auto-update off to stop)"
         fi
     fi
 
     echo
     ok "${C_B}Done.${C_R} Open 'OMEN Control' from your app menu, or run: omen-cli status"
     log "Tray icon: turn it on in OMEN Control → About (or run omen-tray)"
-    [[ $mode == git ]] && log "Update later with: sudo omen-fan-setup update"
+    [[ $mode == git ]] && log "Update later with: sudo omen-control-setup update"
 }
 
 # ----------------------------------------------------------------- update ---
@@ -731,7 +767,7 @@ cmd_update() {
     tar -xzf "$tmp/$TARBALL" -C "$tmp"
     local again=(install --prebuilt --yes)
     [[ $QUIET == 1 ]] && again+=(--quiet)
-    "$tmp/omen-fan/setup.sh" "${again[@]}"
+    "$tmp/omen-control/setup.sh" "${again[@]}"
 }
 
 # -------------------------------------------------------------- uninstall ---
@@ -740,20 +776,21 @@ cmd_uninstall() {
     local bindir=/usr/bin
     # shellcheck disable=SC1090
     [[ -f $CONF ]] && { source "$CONF"; bindir="${BINDIR:-$bindir}"; }
-    ask "Remove omen-fan (daemon, UI, CLI and kernel modules)?" y || exit 0
+    ask "Remove OMEN Control (daemon, UI, CLI and kernel modules)?" y || exit 0
 
     # Hand charging back to the firmware before the limiter disappears.
     [[ -w /sys/devices/platform/hp-wmi/battery_charge_mode ]] &&
         echo auto > /sys/devices/platform/hp-wmi/battery_charge_mode 2>/dev/null || true
 
-    systemctl disable --now omen-fan-update.timer omen-daemon.service 2>/dev/null || true
-    rm -f /etc/systemd/system/{omen-daemon.service,omen-fan-update.service,omen-fan-update.timer}
+    systemctl disable --now omen-control-update.timer omen-daemon.service 2>/dev/null || true
+    rm -f /etc/systemd/system/{omen-daemon.service,omen-control-update.service,omen-control-update.timer}
     rm -rf /etc/systemd/system/omen-daemon.service.d
     pkill -x omen-tray 2>/dev/null || true
-    rm -f "$bindir"/{omen-cli,omen-daemon,omen-ui,omen-tray,omen-fan-setup}
+    rm -f "$bindir"/{omen-cli,omen-daemon,omen-ui,omen-tray,omen-control-setup,omen-fan-setup}
+    remove_old_names
     rm -f /home/*/.config/autostart/omen-tray.desktop
-    rm -f /usr/share/applications/omen-fan.desktop /usr/share/icons/hicolor/scalable/apps/omen-fan.svg
-    rm -f /etc/modules-load.d/omen-fan.conf /run/omen-fand.sock "$STATE_DIR/ryzen.armed"
+    rm -f /usr/share/applications/omen-control.desktop /usr/share/icons/hicolor/scalable/apps/omen-control.svg
+    rm -f /etc/modules-load.d/omen-control.conf /run/omen-fand.sock "$STATE_DIR/ryzen.armed"
     if have dkms; then
         local v
         for v in $(dkms status 2>/dev/null | awk -F'[/,: ]+' -v n="$DKMS_NAME" '$1==n{print $2}' | sort -u); do
@@ -761,7 +798,7 @@ cmd_uninstall() {
             rm -rf "/usr/src/$DKMS_NAME-$v"
         done
     fi
-    rm -rf /lib/modules/*/updates/omen-fan
+    rm -rf /lib/modules/*/updates/omen-control
     depmod -a || true
     systemctl daemon-reload
     if [[ $PURGE == 1 ]]; then
@@ -770,17 +807,17 @@ cmd_uninstall() {
     else
         rm -f "$CONF"
     fi
-    ok "omen-fan removed. Reboot to go back to the stock hp-wmi driver and CPU settings."
+    ok "OMEN Control removed. Reboot to go back to the stock hp-wmi driver and CPU settings."
     log "Kept shared tools it may have installed (ryzenadj, ryzen_smu, dkms, Rust); remove them with your package manager if you like."
 }
 
 # ----------------------------------------------------------------- status ---
 cmd_status() {
     local v; v="$(installed_version)"
-    printf '%-18s %s\n' "omen-fan" "${v:-not installed}"
+    printf '%-18s %s\n' "OMEN Control" "${v:-not installed}"
     [[ -f $CONF ]] && printf '%-18s %s\n' "source" "$(grep -m1 '^SRC_DIR=' "$CONF" | cut -d= -f2) ($(grep -m1 '^MODE=' "$CONF" | cut -d= -f2))"
     printf '%-18s %s\n' "daemon" "$(systemctl is-active omen-daemon.service 2>/dev/null || true)"
-    local au; au="$(systemctl is-enabled omen-fan-update.timer 2>/dev/null)" || true
+    local au; au="$(systemctl is-enabled omen-control-update.timer 2>/dev/null)" || true
     [[ $au == enabled ]] || au=disabled
     printf '%-18s %s\n' "auto-update" "$au"
     printf '%-18s %s\n' "hp-wmi loaded" "$(cat /sys/module/hp_wmi/version 2>/dev/null || echo 'stock/in-tree')"
@@ -814,9 +851,9 @@ cmd_check() {
 cmd_auto_update() {
     need_root
     case "${ARGS[0]:-}" in
-        on) systemctl daemon-reload; systemctl enable --now omen-fan-update.timer; ok "Weekly auto-update on" ;;
-        off) systemctl disable --now omen-fan-update.timer; ok "Auto-update off" ;;
-        *) die "usage: omen-fan-setup auto-update on|off" ;;
+        on) systemctl daemon-reload; systemctl enable --now omen-control-update.timer; ok "Weekly auto-update on" ;;
+        off) systemctl disable --now omen-control-update.timer; ok "Auto-update off" ;;
+        *) die "usage: omen-control-setup auto-update on|off" ;;
     esac
 }
 

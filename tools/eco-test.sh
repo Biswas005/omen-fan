@@ -10,7 +10,7 @@
 #   sudo tools/eco-test.sh            (about 4 minutes; plug in the charger)
 #
 # omen-daemon and power-profiles-daemon are paused during the test and
-# everything is put back afterwards. Needs omen-fan's hp-wmi 3.0 driver
+# everything is put back afterwards. Needs OMEN Control's hp-wmi driver
 # (with the omen_eco_code parameter).
 set -Eeuo pipefail
 
@@ -31,7 +31,7 @@ if [[ $EUID -ne 0 && -z $ROOT ]]; then exec sudo "$0" "$@"; fi
 
 [[ -w $PP ]] || die "no platform profile at $PP"
 [[ -f $PARAM && -f $RAW ]] ||
-    die "omen-fan's hp-wmi 3.0 driver isn't loaded (no omen_eco_code). Run 'sudo ./setup.sh' and reboot if it says hp-wmi is busy."
+    die "OMEN Control's hp-wmi driver isn't loaded (no omen_eco_code). Run 'sudo ./setup.sh' and reboot if it says hp-wmi is busy."
 
 RYZENADJ="${RYZENADJ:-$(command -v ryzenadj || true)}"
 DAEMON="$(command -v omen-daemon || true)"
@@ -156,7 +156,7 @@ run_mode() { # LABEL PROFILE [CODE]
 # ------------------------------------------------------------------ run it ---
 : > "$OUT"
 {
-    echo "omen-fan Eco test  $(date '+%F %T')"
+    echo "OMEN Control Eco test  $(date '+%F %T')"
     echo "board $(cat "$ROOT/sys/class/dmi/id/board_name" 2>/dev/null)  kernel $(uname -r)  hp-wmi $(cat "$ROOT/sys/module/hp_wmi/version" 2>/dev/null)"
     echo "choices: $(cat "$PP_CHOICES")   Eco written as: $ECO_NAME"
     on_ac && echo "power: charger connected" || echo "power: ON BATTERY (results are less useful; plug in the charger)"

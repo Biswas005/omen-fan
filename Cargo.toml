@@ -10,10 +10,10 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "3.0.0"
+version = "3.1.0"
 license = "GPL-3.0-only"
 authors = ["Amardeep Biswas"]
-repository = "https://github.com/Biswas005/omen-fan"
+repository = "https://github.com/Biswas005/omen-control"
 
 [workspace.dependencies]
 anyhow = "1"

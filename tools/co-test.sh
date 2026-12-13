@@ -14,7 +14,7 @@ set -uo pipefail
 LOG=/var/log/co_test.log
 [[ $EUID -eq 0 ]] || { echo "run as root (sudo)"; exit 1; }
 command -v stress-ng >/dev/null || { echo "install stress-ng first"; exit 1; }
-command -v omen-cli >/dev/null || { echo "omen-cli not found; install omen-fan first"; exit 1; }
+command -v omen-cli >/dev/null || { echo "omen-cli not found; install OMEN Control first"; exit 1; }
 
 log() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; sync; }
 

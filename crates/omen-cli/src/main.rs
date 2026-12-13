@@ -577,7 +577,7 @@ fn main() -> Result<()> {
         }
         Some("ryzen") => ryzen_cmd(&args[1..])?,
         Some("doctor") => doctor(),
-        Some("version") | Some("--version") | Some("-V") => println!("omen-fan {}", env!("CARGO_PKG_VERSION")),
+        Some("version") | Some("--version") | Some("-V") => println!("OMEN Control {}", env!("CARGO_PKG_VERSION")),
         Some("help") | Some("--help") | Some("-h") => usage(),
         Some("gpu") if args.get(1).map(|s| s.as_str()) == Some("mode") => {
             let snapshot = get_snapshot()?;

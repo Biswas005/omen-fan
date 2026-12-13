@@ -13,7 +13,7 @@ pub fn show(app: &mut App, s: &Snapshot, ui: &mut Ui) {
                 ui.add_space(-6.0);
                 ui.label(
                     RichText::new(format!(
-                        "Board {} · {} CPU cores · omen-fan {}",
+                        "Board {} · {} CPU cores · OMEN Control {}",
                         caps.board_id.as_deref().unwrap_or("?"),
                         caps.cpu_cores,
                         env!("CARGO_PKG_VERSION")
@@ -76,11 +76,11 @@ pub fn show(app: &mut App, s: &Snapshot, ui: &mut Ui) {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.hyperlink_to(RichText::new("GitHub").color(BLUE), "https://github.com/Biswas005/omen-fan");
+            ui.hyperlink_to(RichText::new("GitHub").color(BLUE), "https://github.com/Biswas005/omen-control");
             ui.label(RichText::new("·").color(FAINT));
-            ui.hyperlink_to(RichText::new("Report a bug").color(BLUE), "https://github.com/Biswas005/omen-fan/issues");
+            ui.hyperlink_to(RichText::new("Report a bug").color(BLUE), "https://github.com/Biswas005/omen-control/issues");
             ui.label(RichText::new("·").color(FAINT));
-            ui.hyperlink_to(RichText::new("☕ Support the project").color(BLUE), "https://github.com/Biswas005/omen-fan#support");
+            ui.hyperlink_to(RichText::new("☕ Support the project").color(BLUE), "https://github.com/Biswas005/omen-control#support");
         });
         ui.label(
             RichText::new("Credits: alou-S (original omen-fan), Linux hp-wmi authors, TUXOV, Yunus Emre YILMAZ (OMEN Space driver base), FlyGoat (RyzenAdj).")
@@ -110,7 +110,7 @@ fn set_tray(on: bool) -> std::io::Result<()> {
         }
         std::fs::write(
             &path,
-            "[Desktop Entry]\nType=Application\nName=OMEN Control tray\nExec=omen-tray\nIcon=omen-fan\n\
+            "[Desktop Entry]\nType=Application\nName=OMEN Control tray\nExec=omen-tray\nIcon=omen-control\n\
              X-GNOME-Autostart-enabled=true\nNoDisplay=true\n",
         )?;
         std::process::Command::new("omen-tray").spawn().map(|_| ())

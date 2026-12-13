@@ -1,4 +1,4 @@
-# omen-fan kernel modules: hp-wmi (fan, profiles, MUX, battery mode) and
+# OMEN Control kernel modules: hp-wmi (fan, profiles, MUX, battery mode) and
 # hp-omen-extra (keyboard RGB, lightbar, Windows-key lock).
 #
 #   make                 build against the running kernel

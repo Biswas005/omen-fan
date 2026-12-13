@@ -1,5 +1,5 @@
 [Unit]
-Description=Weekly omen-fan update check
+Description=Weekly OMEN Control update check
 
 [Timer]
 OnCalendar=weekly

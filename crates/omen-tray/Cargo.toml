@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "System tray icon for omen-fan"
+description = "System tray icon for OMEN Control"
 
 [dependencies]
 anyhow.workspace = true

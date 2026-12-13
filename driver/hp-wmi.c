@@ -10,12 +10,12 @@
  * Copyright (C) 2005 Bernhard Rosenkraenzer <bero@arklinux.org>
  * Copyright (C) 2005 Dmitry Torokhov <dtor@mail.ru>
  *
- * Out-of-tree build shipped with omen-fan:
+ * Out-of-tree build shipped with OMEN Control (formerly omen-fan):
  *   - fan/RGB/board work by TUXOV (hp-wmi-fan-and-backlight-control) and
  *     Yunus Emre YILMAZ (omen-space, https://github.com/yunusemreyl/omen-space);
  *   - OMEN 16-n0xxx (8A44) Omen-path profile, Eco (0x100) thermal mode and
  *     the string graphics_mode/graphics_modes MUX interface by
- *     Amardeep Biswas (omen-fan, https://github.com/Biswas005/omen-fan).
+ *     Amardeep Biswas (OMEN Control, https://github.com/Biswas005/omen-control).
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -69,7 +69,7 @@
 MODULE_AUTHOR("Matthew Garrett <mjg59@srcf.ucam.org>");
 MODULE_DESCRIPTION("HP laptop WMI driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("3.0.0");
+MODULE_VERSION("3.1.0");
 
 MODULE_ALIAS("wmi:95F24279-4D7B-4334-9387-ACCDC67EF61C");
 MODULE_ALIAS("wmi:5FB7F034-2C63-45E9-BE91-3D44E2C707E4");
@@ -115,7 +115,7 @@ enum hp_thermal_profile_omen_v1 {
 	HP_OMEN_V1_THERMAL_PROFILE_DEFAULT     = 0x30,
 	HP_OMEN_V1_THERMAL_PROFILE_PERFORMANCE = 0x31,
 	/*
-	 * Eco/"cool" on Omen V1 boards (omen-fan). Kept as 0x100 so it never
+	 * Eco/"cool" on Omen V1 boards (OMEN Control). Kept as 0x100 so it never
 	 * collides with HP_OMEN_V0_THERMAL_PROFILE_DEFAULT in the EC readback
 	 * switch. The WMI 0x1A payload is a single byte, so the firmware
 	 * receives (u8)0x100 == 0x00; see omen_thermal_profile_set().
@@ -1880,7 +1880,7 @@ static ssize_t gpu_mux_supported_modes_show(struct device *dev,
 }
 
 /*
- * graphics_mode / graphics_modes (omen-fan): MUX switch as strings
+ * graphics_mode / graphics_modes (OMEN Control): MUX switch as strings
  * ("hybrid", "discrete", "optimus") through WMI GM commands 0x52/0x53.
  * Only probed on machines that have an NVIDIA GPU (see has_nvidia_gpu()).
  * A change takes effect after a reboot.
@@ -4333,7 +4333,7 @@ static void __init setup_active_thermal_profile_params(void)
 }
 static const struct dmi_system_id broken_omen_hpc_guid_boards[] __initconst = {
 	{
-		/* 8A44: profiles/eco validated on the standard BIOS GUID (omen-fan). */
+		/* 8A44: profiles/eco validated on the standard BIOS GUID (OMEN Control). */
 		.matches = { DMI_MATCH(DMI_BOARD_NAME, "8A44") },
 	},
 	{

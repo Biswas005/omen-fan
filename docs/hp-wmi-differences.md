@@ -1,5 +1,8 @@
 # hp-wmi: omen-fan vs OMEN Space, and what 3.0 ships
 
+(omen-fan is now called OMEN Control; version numbers below are the omen-fan
+releases where each change landed.)
+
 omen-fan up to 2.x shipped `Driver/hp-wmi.c` (2,935 lines). OMEN Space ships
 `driver/hp-wmi.c` (4,476 lines) plus `driver/hp-omen-extra.c`. omen-fan 3.0
 ships `driver/hp-wmi.c` built from OMEN Space's driver (v2.8.1, commit

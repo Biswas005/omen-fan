@@ -1,0 +1,9 @@
+[Unit]
+Description=Update OMEN Control (daemon, UI and kernel modules)
+Documentation=https://github.com/Biswas005/omen-control
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/omen-control-setup update --yes --quiet

@@ -24,7 +24,7 @@ pub fn show(app: &mut App, s: &Snapshot, ui: &mut Ui) {
                 ui,
                 YELLOW,
                 "No RGB keyboard found",
-                "Keyboard RGB comes from the hp-omen-extra kernel module. Reinstall with `sudo omen-fan-setup install` and check `omen-cli doctor`.",
+                "Keyboard RGB comes from the hp-omen-extra kernel module. Reinstall with `sudo omen-control-setup install` and check `omen-cli doctor`.",
             );
         });
     } else {

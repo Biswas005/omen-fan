@@ -61,7 +61,7 @@ fn smu_error(text: &str) -> String {
     if Path::new("/sys/kernel/ryzen_smu_drv").exists() {
         line.to_string()
     } else {
-        format!("{line}. The ryzen_smu kernel module fixes this: sudo omen-fan-setup install sets it up")
+        format!("{line}. The ryzen_smu kernel module fixes this: sudo omen-control-setup install sets it up")
     }
 }
 

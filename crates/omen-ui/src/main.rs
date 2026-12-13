@@ -366,7 +366,7 @@ fn sidebar(app: &mut App, ctx: &egui::Context, compact: bool) {
                     }
                 });
                 if !compact {
-                    ui.label(RichText::new(format!("omen-fan {}", env!("CARGO_PKG_VERSION"))).size(11.5).color(FAINT));
+                    ui.label(RichText::new(format!("OMEN Control {}", env!("CARGO_PKG_VERSION"))).size(11.5).color(FAINT));
                 }
             });
         });
@@ -476,14 +476,27 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
     ctx.request_repaint_after(Duration::from_millis(500));
 }
 
-/// OMEN-style diamond mark.
+/// The app mark (same as assets/omen.svg): red hexagon, dark inner hexagon, ring.
 pub fn logo(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let p = ui.painter_at(rect);
-    let pt = |x: f32, y: f32| egui::pos2(rect.left() + x * size, rect.top() + y * size);
-    p.rect_filled(rect, size * 0.26, ACCENT.gamma_multiply(0.14));
-    p.add(egui::Shape::convex_polygon(vec![pt(0.5, 0.14), pt(0.86, 0.5), pt(0.5, 0.86), pt(0.14, 0.5)], ACCENT, egui::Stroke::NONE));
-    p.add(egui::Shape::convex_polygon(vec![pt(0.5, 0.34), pt(0.66, 0.5), pt(0.5, 0.66), pt(0.34, 0.5)], SIDEBAR, egui::Stroke::NONE));
+    // Coordinates from the 256×256 SVG.
+    let pt = |x: f32, y: f32| egui::pos2(rect.left() + x / 256.0 * size, rect.top() + y / 256.0 * size);
+    let hex = |pts: [(f32, f32); 6]| pts.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>();
+    let red = Color32::from_rgb(0xf4, 0x43, 0x36);
+    let dark = Color32::from_rgb(0x11, 0x11, 0x11);
+    p.add(egui::Shape::convex_polygon(
+        hex([(128.0, 20.0), (216.0, 64.0), (216.0, 192.0), (128.0, 236.0), (40.0, 192.0), (40.0, 64.0)]),
+        red,
+        egui::Stroke::NONE,
+    ));
+    p.add(egui::Shape::convex_polygon(
+        hex([(128.0, 48.0), (192.0, 80.0), (192.0, 176.0), (128.0, 208.0), (64.0, 176.0), (64.0, 80.0)]),
+        dark,
+        egui::Stroke::NONE,
+    ));
+    // Ring: outer radius 40, inner 20 -> centre line 30, width 20.
+    p.circle_stroke(pt(128.0, 128.0), 30.0 / 256.0 * size, egui::Stroke::new(20.0 / 256.0 * size, red));
 }
 
 fn load_icon() -> IconData {

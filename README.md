@@ -1,12 +1,18 @@
-# omen-fan
+<img src="crates/omen-ui/assets/omen.svg" width="88" align="right" alt="">
+
+# OMEN Control
 
 Fan curves, power profiles, keyboard RGB, battery charge limit and Ryzen
 Curve Optimizer for **HP OMEN** (and many Victus) laptops on Linux. A Rust
 daemon, desktop app (`omen-ui`) and CLI (`omen-cli`), plus a patched `hp-wmi`
 kernel driver installed through DKMS.
 
+Formerly **omen-fan**: renamed in 3.1 so the app and the repo share one name.
+Old links and `omen-control-setup` keep working, and installing 3.1 takes over an
+omen-fan install with its settings.
+
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/Biswas005/omen-fan)](https://github.com/Biswas005/omen-fan/releases)
+[![Release](https://img.shields.io/github/v/release/Biswas005/omen-control)](https://github.com/Biswas005/omen-control/releases)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/biswas005)
 
 > **Use at your own risk.** This software writes to firmware (WMI/EC) and can
@@ -52,8 +58,8 @@ If yours works or doesn't, please open an issue with the output of
 ## Install
 
 ```sh
-git clone https://github.com/Biswas005/omen-fan.git
-cd omen-fan
+git clone https://github.com/Biswas005/omen-control.git
+cd omen-control
 sudo ./setup.sh
 ```
 
@@ -87,8 +93,8 @@ Then it:
 
 Log out and back in once afterwards so the `omen` group applies.
 
-Without git: download `omen-fan-x86_64-unknown-linux-gnu.tar.gz` from
-[Releases](https://github.com/Biswas005/omen-fan/releases), extract it, and
+Without git: download `omen-control-x86_64-unknown-linux-gnu.tar.gz` from
+[Releases](https://github.com/Biswas005/omen-control/releases), extract it, and
 run `sudo ./setup.sh` inside the folder (no Rust needed). Every push to
 `main` refreshes the **nightly** pre-release; a new version number in
 `Cargo.toml` publishes a regular release.
@@ -96,11 +102,11 @@ run `sudo ./setup.sh` inside the folder (no Rust needed). Every push to
 ### Update, auto-update, uninstall
 
 ```sh
-sudo omen-fan-setup update             # git pull + rebuild, or latest release
-sudo omen-fan-setup auto-update on     # weekly check (systemd timer); "off" to stop
-omen-fan-setup status                  # versions, daemon, DKMS, timer, ryzenadj
-omen-fan-setup check                   # requirements: found (used) or missing
-sudo omen-fan-setup uninstall          # add --purge to delete settings too
+sudo omen-control-setup update             # git pull + rebuild, or latest release
+sudo omen-control-setup auto-update on     # weekly check (systemd timer); "off" to stop
+omen-control-setup status                  # versions, daemon, DKMS, timer, ryzenadj
+omen-control-setup check                   # requirements: found (used) or missing
+sudo omen-control-setup uninstall          # add --purge to delete settings too
 ```
 
 Every command accepts `--yes` for no questions.
@@ -167,13 +173,13 @@ while the laptop is off or in another OS. 100 % turns the limit off.
 
 - **`omen-cli doctor`** lists the driver version, loaded modules, profile
   choices, RGB LEDs, the ryzenadj the daemon uses and the ryzen_smu module.
-- **DKMS build failed:** see `/var/lib/dkms/omen-fan-hp-wmi/<version>/build/make.log`.
+- **DKMS build failed:** see `/var/lib/dkms/omen-control-hp-wmi/<version>/build/make.log`.
   Missing headers are the usual cause (`linux-cachyos-headers` on CachyOS).
 - **Modules don't load with Secure Boot:** enroll DKMS's key with
   `sudo mokutil --import /var/lib/dkms/mok.pub` and reboot.
-- **Ryzen tuning unavailable:** run `sudo omen-fan-setup check`. It shows
+- **Ryzen tuning unavailable:** run `sudo omen-control-setup check`. It shows
   whether ryzenadj is found and whether it reaches the SMU; `sudo
-  omen-fan-setup install` adds ryzenadj or the `ryzen_smu` module if needed.
+  omen-control-setup install` adds ryzenadj or the `ryzen_smu` module if needed.
 - **Power Save behaves like Balanced:** run `sudo tools/eco-test.sh` to compare
   the Eco codes (`0x100` and `0x50`); see [docs/hp-wmi-differences.md](docs/hp-wmi-differences.md).
 - **Permission denied in the app:** log out and back in (the `omen` group).
@@ -198,13 +204,13 @@ Settings live in `/var/lib/omen-fand/state.db`.
 - **[TUXOV](https://github.com/TUXOV/hp-wmi-fan-and-backlight-control)** for the
   manual fan control and keyboard backlight work in hp-wmi.
 - **Yunus Emre YILMAZ ([OMEN Space](https://github.com/yunusemreyl/omen-space))**:
-  omen-fan 3.0's `hp-wmi.c` is based on OMEN Space's driver (board support,
+  the `hp-wmi.c` here (since omen-fan 3.0) is based on OMEN Space's driver (board support,
   kernel compatibility, fan safety, charge mode), and `hp-omen-extra.c` is
   theirs unchanged. See [docs/hp-wmi-differences.md](docs/hp-wmi-differences.md)
   for exactly what comes from where.
 - **[FlyGoat/RyzenAdj](https://github.com/FlyGoat/RyzenAdj)** for Ryzen SMU access.
 
-omen-fan's own additions (OMEN 16-n0xxx support, the `0x100` Eco mode,
+This project's own additions (OMEN 16-n0xxx support, the `0x100` Eco mode,
 string MUX interface and the per-profile cTGP/PPAB on the Omen path, first
 published in May 2026) are free to reuse under the licenses below. Please
 keep the credit lines when you do.
@@ -216,6 +222,6 @@ kernel modules in `driver/` are **GPL-2.0-or-later**, like Linux.
 
 ## Support
 
-If omen-fan saves your fans or your battery, you can
+If OMEN Control saves your fans or your battery, you can
 [buy me a coffee](https://buymeacoffee.com/biswas005). Bug reports
 with `omen-cli doctor` output help just as much.

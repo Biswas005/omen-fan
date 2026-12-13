@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Core library for OMEN fan control"
+description = "Core library for OMEN Control"
 repository.workspace = true
-homepage = "https://github.com/Biswas005/omen-fan"
+homepage = "https://github.com/Biswas005/omen-control"
 
 [dependencies]
 serde.workspace = true

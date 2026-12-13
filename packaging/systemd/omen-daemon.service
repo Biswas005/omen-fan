@@ -1,6 +1,6 @@
 [Unit]
-Description=OMEN fan, lighting and CPU tuning daemon (omen-fan)
-Documentation=https://github.com/Biswas005/omen-fan
+Description=OMEN fan, lighting and CPU tuning daemon (OMEN Control)
+Documentation=https://github.com/Biswas005/omen-control
 After=systemd-modules-load.service
 Conflicts=omen-space-daemon.service
 

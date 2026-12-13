@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Graphical user interface for OMEN fan control"
+description = "Desktop app for OMEN Control"
 
 
 [dependencies]
