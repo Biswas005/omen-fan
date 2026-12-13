@@ -476,36 +476,43 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
     ctx.request_repaint_after(Duration::from_millis(500));
 }
 
-/// The app mark (same as assets/omen.svg): red hexagon, dark inner hexagon, ring.
+/// The app mark: assets/omen.svg (the same file as the window, tray and
+/// desktop icon), rendered once into a texture.
 pub fn logo(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    let p = ui.painter_at(rect);
-    // Coordinates from the 256×256 SVG.
-    let pt = |x: f32, y: f32| egui::pos2(rect.left() + x / 256.0 * size, rect.top() + y / 256.0 * size);
-    let hex = |pts: [(f32, f32); 6]| pts.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>();
-    let red = Color32::from_rgb(0xf4, 0x43, 0x36);
-    let dark = Color32::from_rgb(0x11, 0x11, 0x11);
-    p.add(egui::Shape::convex_polygon(
-        hex([(128.0, 20.0), (216.0, 64.0), (216.0, 192.0), (128.0, 236.0), (40.0, 192.0), (40.0, 64.0)]),
-        red,
-        egui::Stroke::NONE,
-    ));
-    p.add(egui::Shape::convex_polygon(
-        hex([(128.0, 48.0), (192.0, 80.0), (192.0, 176.0), (128.0, 208.0), (64.0, 176.0), (64.0, 80.0)]),
-        dark,
-        egui::Stroke::NONE,
-    ));
-    // Ring: outer radius 40, inner 20 -> centre line 30, width 20.
-    p.circle_stroke(pt(128.0, 128.0), 30.0 / 256.0 * size, egui::Stroke::new(20.0 / 256.0 * size, red));
+    let id = egui::Id::new("omen-control-logo");
+    let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(id));
+    let tex = tex.unwrap_or_else(|| {
+        let icon = render_svg(256);
+        let image = egui::ColorImage::from_rgba_premultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+        let tex = ui.ctx().load_texture("omen-control-logo", image, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
+        tex
+    });
+    ui.image((tex.id(), Vec2::splat(size)));
+}
+
+/// assets/omen.svg as premultiplied RGBA at `px` × `px`.
+fn render_svg(px: u32) -> IconData {
+    let svg = include_bytes!("../assets/omen.svg");
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).expect("svg");
+    let mut pixmap = tiny_skia::Pixmap::new(px, px).expect("pixmap");
+    let scale = px as f32 / tree.size().width();
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    IconData { rgba: pixmap.data().to_vec(), width: px, height: px }
 }
 
 fn load_icon() -> IconData {
-    let svg = include_bytes!("../assets/omen.svg");
-    let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).expect("svg");
-    let size = tree.size().to_int_size();
-    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).expect("pixmap");
-    resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
-    IconData { rgba: pixmap.data().to_vec(), width: size.width(), height: size.height() }
+    // The window icon wants straight (unmultiplied) alpha.
+    let mut icon = render_svg(256);
+    for px in icon.rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    icon
 }
 
 fn main() -> Result<()> {
